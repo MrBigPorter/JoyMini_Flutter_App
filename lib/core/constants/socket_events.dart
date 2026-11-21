@@ -96,6 +96,9 @@ abstract class SocketEvents {
   /// 转人工
   static const String aiTransfer = 'ai_transfer';
 
+  /// 人工结束，切回 AI
+  static const String aiHandoffReturned = 'ai_handoff_returned';
+
   /// AI operation confirmation
   static const String aiConfirm = 'ai_confirm';
 

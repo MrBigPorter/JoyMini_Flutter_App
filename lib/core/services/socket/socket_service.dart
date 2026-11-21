@@ -141,6 +141,7 @@ mixin SocketDispatcherMixin on _SocketBase {
       case SocketEvents.aiDone:
       case SocketEvents.aiError:
       case SocketEvents.aiTransfer:
+      case SocketEvents.aiHandoffReturned:
       case SocketEvents.aiConfirm:
       case SocketEvents.aiActionResult:
         _onAiEvent(type, data);

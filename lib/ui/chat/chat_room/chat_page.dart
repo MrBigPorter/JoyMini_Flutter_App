@@ -187,6 +187,34 @@ class _ChatPageState extends ConsumerState<ChatPage> with ChatPageLogic {
 
                   return Stack(
                     children: [
+                      if (chatState.handoffBanner?.isNotEmpty == true)
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: SafeArea(
+                            bottom: false,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .secondaryContainer,
+                              child: Text(
+                                chatState.handoffBanner!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSecondaryContainer,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       GestureDetector(
                         onTap: () {
                           FocusScope.of(context).unfocus();

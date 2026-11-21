@@ -257,8 +257,25 @@ class ChatEventHandler {
           );
           _aiResponseBuffer = '';
           _lastAiStep = '';
+          vmNotifier.setHandoffBanner(
+            data['mode'] == 'offline'
+                ? '客服暂时不在线，可以先留言，我们会尽快联系您'
+                : '已转人工，客服会尽快回复',
+          );
           _updateListSnapshot(
-            'Transferred to human agent',
+            data['mode'] == 'offline' ? '客服暂时不在线' : '已转人工',
+            DateTime.now().millisecondsSinceEpoch,
+          );
+          break;
+
+        case SocketEvents.aiHandoffReturned:
+          debugPrint('[ChatEventHandler] AI handoff returned');
+          vmNotifier.clearAiStreaming();
+          vmNotifier.setHandoffBanner('人工服务已结束，AI 继续');
+          _aiResponseBuffer = '';
+          _lastAiStep = '';
+          _updateListSnapshot(
+            'AI 继续为您服务',
             DateTime.now().millisecondsSinceEpoch,
           );
           break;

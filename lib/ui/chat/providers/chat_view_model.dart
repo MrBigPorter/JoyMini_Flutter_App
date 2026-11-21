@@ -26,6 +26,8 @@ class ChatListState {
   final String? confirmErrorMessage;
   /// 提现验证码有效期（epoch ms）；0 表示不适用。
   final int confirmOtpExpiresAt;
+  /// 人工交接横幅：null=不显示；文案由事件设置。
+  final String? handoffBanner;
 
   ChatListState({
     this.messages = const [],
@@ -39,6 +41,7 @@ class ChatListState {
     this.confirmCardStatus = ConfirmCardStatus.pending,
     this.confirmErrorMessage = null,
     this.confirmOtpExpiresAt = 0,
+    this.handoffBanner,
   });
 
   ChatListState copyWith({
@@ -53,6 +56,8 @@ class ChatListState {
     ConfirmCardStatus? confirmCardStatus,
     String? confirmErrorMessage,
     int? confirmOtpExpiresAt,
+    String? handoffBanner,
+    bool clearHandoffBanner = false,
     bool clearAiError = false,
     bool clearConfirm = false,
   }) {
@@ -72,6 +77,9 @@ class ChatListState {
       confirmOtpExpiresAt: clearConfirm
           ? 0
           : (confirmOtpExpiresAt ?? this.confirmOtpExpiresAt),
+      handoffBanner: clearHandoffBanner
+          ? null
+          : (handoffBanner ?? this.handoffBanner),
     );
   }
 }
@@ -603,6 +611,15 @@ class ChatViewModel extends StateNotifier<ChatListState> {
     if (!mounted) return;
     if (state.confirmErrorMessage == null) return;
     state = state.copyWith(clearAiError: true);
+  }
+
+  /// 人工交接状态横幅（转人工/离线/回 AI）。
+  void setHandoffBanner(String? text) {
+    if (!mounted) return;
+    state = state.copyWith(handoffBanner: text ?? '');
+    if (text == null) {
+      state = state.copyWith(clearHandoffBanner: true);
+    }
   }
 
   void clearConfirm() {
