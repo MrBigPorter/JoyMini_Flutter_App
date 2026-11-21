@@ -20,6 +20,8 @@ abstract class AiActionGateway {
   Future<AiConfirmResponse> confirmWithOtp(String code);
 
   Future<void> cancel(String token);
+
+  Future<AiConfirmResponse> resendOtp();
 }
 
 class ApiAiActionGateway implements AiActionGateway {
@@ -47,6 +49,15 @@ class ApiAiActionGateway implements AiActionGateway {
   Future<void> cancel(String token) async {
     try {
       await Api.cancelAiAction(token);
+    } catch (e) {
+      throw AiActionException(_messageOf(e));
+    }
+  }
+
+  @override
+  Future<AiConfirmResponse> resendOtp() async {
+    try {
+      return await Api.resendAiActionOtp();
     } catch (e) {
       throw AiActionException(_messageOf(e));
     }

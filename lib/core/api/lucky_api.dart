@@ -948,6 +948,15 @@ class Api {
     return AiConfirmResponse.fromJson(_asMap(res));
   }
 
+  /// 重新发送提现验证码（仍绑定当前待执行任务）。
+  static Future<AiConfirmResponse> resendAiActionOtp() async {
+    final res = await Http.post<dynamic>(
+      '/api/v1/ai/customer/confirm/otp/resend',
+      data: const {},
+    );
+    return AiConfirmResponse.fromJson(_asMap(res));
+  }
+
   /// 取消待执行的卡片动作（服务端消费令牌并置为 CANCELLED）。
   static Future<void> cancelAiAction(String token) async {
     await Http.post<dynamic>(

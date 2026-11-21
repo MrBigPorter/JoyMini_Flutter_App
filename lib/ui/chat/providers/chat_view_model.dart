@@ -24,6 +24,8 @@ class ChatListState {
   final AiConfirmData? confirmData;
   final ConfirmCardStatus confirmCardStatus;
   final String? confirmErrorMessage;
+  /// 提现验证码有效期（epoch ms）；0 表示不适用。
+  final int confirmOtpExpiresAt;
 
   ChatListState({
     this.messages = const [],
@@ -36,6 +38,7 @@ class ChatListState {
     this.confirmData = null,
     this.confirmCardStatus = ConfirmCardStatus.pending,
     this.confirmErrorMessage = null,
+    this.confirmOtpExpiresAt = 0,
   });
 
   ChatListState copyWith({
@@ -49,6 +52,7 @@ class ChatListState {
     AiConfirmData? confirmData,
     ConfirmCardStatus? confirmCardStatus,
     String? confirmErrorMessage,
+    int? confirmOtpExpiresAt,
     bool clearAiError = false,
     bool clearConfirm = false,
   }) {
@@ -65,6 +69,9 @@ class ChatListState {
       confirmErrorMessage: clearAiError
           ? null
           : (confirmErrorMessage ?? this.confirmErrorMessage),
+      confirmOtpExpiresAt: clearConfirm
+          ? 0
+          : (confirmOtpExpiresAt ?? this.confirmOtpExpiresAt),
     );
   }
 }
@@ -412,9 +419,14 @@ class ChatViewModel extends StateNotifier<ChatListState> {
   }
 
   void setConfirm(AiConfirmData data) {
+    // 卡片轮次没有流式正文：清掉「正在输入」气泡，避免卡片下方留一个闪烁光标。
     state = state.copyWith(
       confirmData: data,
       confirmCardStatus: ConfirmCardStatus.pending,
+      isAiStreaming: false,
+      currentAiToken: '',
+      aiStatusText: '',
+      confirmOtpExpiresAt: 0,
       clearAiError: true,
     );
   }
@@ -441,6 +453,7 @@ class ChatViewModel extends StateNotifier<ChatListState> {
       if (response.needOtp) {
         state = state.copyWith(
           confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+          confirmOtpExpiresAt: response.otpExpiresAt,
         );
         return;
       }
@@ -474,7 +487,10 @@ class ChatViewModel extends StateNotifier<ChatListState> {
     if (_otpSubmitting) return;
 
     _otpSubmitting = true;
-    state = state.copyWith(clearAiError: true);
+    state = state.copyWith(
+      confirmCardStatus: ConfirmCardStatus.otpSubmitting,
+      clearAiError: true,
+    );
     try {
       final response = await _gateway.confirmWithOtp(code);
       if (!mounted) return;
@@ -556,6 +572,37 @@ class ChatViewModel extends StateNotifier<ChatListState> {
         confirmErrorMessage: result.message.isNotEmpty ? result.message : '操作失败',
       );
     }
+  }
+
+  /// 重新发送提现验证码；失败保留卡片和错误提示。
+  Future<void> resendConfirmOtp() async {
+    if (state.confirmCardStatus != ConfirmCardStatus.awaitingOtp &&
+        state.confirmCardStatus != ConfirmCardStatus.otpSubmitting) {
+      return;
+    }
+    if (_otpSubmitting) return;
+    try {
+      final response = await _gateway.resendOtp();
+      if (!mounted) return;
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmOtpExpiresAt: response.otpExpiresAt,
+        clearAiError: true,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmErrorMessage: _errorText(e),
+      );
+    }
+  }
+
+  /// 用户开始修改输入时清掉旧错误，避免红色提示一直挂着。
+  void clearConfirmError() {
+    if (!mounted) return;
+    if (state.confirmErrorMessage == null) return;
+    state = state.copyWith(clearAiError: true);
   }
 
   void clearConfirm() {

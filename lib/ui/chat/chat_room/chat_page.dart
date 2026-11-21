@@ -217,6 +217,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with ChatPageLogic {
                                   onConfirmAction: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).confirmAction(),
                                   onSubmitOtp: (code) => ref.read(chatViewModelProvider(widget.conversationId).notifier).submitConfirmOtp(code),
                                   onExpired: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).markConfirmExpired(),
+                                  onResendOtp: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).resendConfirmOtp(),
+                                  onOtpChanged: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).clearConfirmError(),
                                 );
                               }
                               if (hasStreamingBubble) {

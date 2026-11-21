@@ -10,10 +10,12 @@ class _FakeGateway implements AiActionGateway {
   Object? confirmError;
   Object? otpError;
   Object? cancelError;
+  Object? resendError;
 
   final List<String> confirmTokens = [];
   final List<String> otpCodes = [];
   final List<String> cancelTokens = [];
+  int resendCount = 0;
 
   @override
   Future<AiConfirmResponse> confirm(String token) async {
@@ -33,6 +35,16 @@ class _FakeGateway implements AiActionGateway {
   Future<void> cancel(String token) async {
     cancelTokens.add(token);
     if (cancelError != null) throw cancelError!;
+  }
+
+  @override
+  Future<AiConfirmResponse> resendOtp() async {
+    resendCount += 1;
+    if (resendError != null) throw resendError!;
+    return AiConfirmResponse(
+      success: true,
+      otpExpiresAt: DateTime.now().millisecondsSinceEpoch + 300000,
+    );
   }
 }
 
@@ -177,6 +189,52 @@ void main() {
 
       expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
       expect(vm.state.confirmErrorMessage, '验证码已过期');
+    });
+  });
+
+  group('ChatViewModel OTP lifecycle', () {
+    test('needOtp stores the server expiry timestamp', () async {
+      final gateway = _FakeGateway()
+        ..confirmResult = AiConfirmResponse(
+          needOtp: true,
+          otpExpiresAt: 123456789,
+        );
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.confirmAction();
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+      expect(vm.state.confirmOtpExpiresAt, 123456789);
+    });
+
+    test('resend refreshes the expiry and clears stale errors', () async {
+      final gateway = _FakeGateway()
+        ..confirmResult = const AiConfirmResponse(needOtp: true);
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+      await vm.confirmAction();
+
+      await vm.resendConfirmOtp();
+
+      expect(gateway.resendCount, 1);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+      expect(vm.state.confirmOtpExpiresAt, greaterThan(0));
+      expect(vm.state.confirmErrorMessage, isNull);
+    });
+
+    test('double OTP submit only hits the gateway once', () async {
+      final gateway = _FakeGateway()
+        ..confirmResult = const AiConfirmResponse(needOtp: true);
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+      await vm.confirmAction();
+
+      final first = vm.submitConfirmOtp('123456');
+      final second = vm.submitConfirmOtp('123456');
+      await Future.wait([first, second]);
+
+      expect(gateway.otpCodes, ['123456']);
     });
   });
 

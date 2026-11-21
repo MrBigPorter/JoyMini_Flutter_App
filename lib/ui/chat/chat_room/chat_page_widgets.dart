@@ -363,6 +363,8 @@ Widget _buildConfirmCard(
   required VoidCallback onConfirmAction,
   required ValueChanged<String> onSubmitOtp,
   required VoidCallback onExpired,
+  required VoidCallback onResendOtp,
+  required VoidCallback onOtpChanged,
 }) {
   final confirm = chatState.confirmData;
   if (confirm == null) return const SizedBox.shrink();
@@ -375,6 +377,9 @@ Widget _buildConfirmCard(
     onCancel: onCancelConfirm,
     onSubmitOtp: onSubmitOtp,
     onExpired: onExpired,
+    onResendOtp: onResendOtp,
+    onOtpChanged: onOtpChanged,
+    otpExpiresAt: chatState.confirmOtpExpiresAt,
   );
 }
 

@@ -290,14 +290,8 @@ class ChatEventHandler {
             'success=${result.success}, message=${result.message}',
           );
           vmNotifier.handleActionResult(result);
-          if (result.message.isNotEmpty) {
-            // 结果消息进入会话（DB 流会驱动气泡渲染）。
-            _saveAiMessage(result.message);
-            _updateListSnapshot(
-              result.message,
-              DateTime.now().millisecondsSinceEpoch,
-            );
-          }
+          // 结果消息由服务端落 ChatMessage 后走统一消息通道，这里不再本地写一份，
+          // 否则会出现两条一样的消息。
           _aiResponseBuffer = '';
           _lastAiStep = '';
           break;

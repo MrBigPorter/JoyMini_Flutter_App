@@ -155,11 +155,14 @@ class AiConfirmResponse {
   final bool needOtp;
   final bool success;
   final String? message;
+  /// 验证码有效期（epoch ms）；0 表示服务端未返回。
+  final int otpExpiresAt;
 
   const AiConfirmResponse({
     this.needOtp = false,
     this.success = true,
     this.message,
+    this.otpExpiresAt = 0,
   });
 
   factory AiConfirmResponse.fromJson(Map<String, dynamic> json) {
@@ -169,6 +172,7 @@ class AiConfirmResponse {
       needOtp: needOtp,
       success: rawSuccess is bool ? rawSuccess : !needOtp,
       message: json['message']?.toString() ?? json['msg']?.toString(),
+      otpExpiresAt: (json['otpExpiresAt'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -200,6 +204,7 @@ enum ConfirmCardStatus {
   expired, // 已过期
   loading, // 确认中（调 API 中）
   awaitingOtp, // 已确认，等待用户输入短信验证码
+  otpSubmitting, // 验证码提交中
   success, // 操作成功
   failed, // 操作失败
   cancelled, // 用户取消
