@@ -1,0 +1,246 @@
+import 'package:flutter_app/ui/chat/models/ai_action_model.dart';
+import 'package:flutter_app/ui/chat/providers/chat_view_model.dart';
+import 'package:flutter_app/ui/chat/services/ai_action_gateway.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _FakeGateway implements AiActionGateway {
+  AiConfirmResponse confirmResult = const AiConfirmResponse();
+  AiConfirmResponse otpResult = const AiConfirmResponse();
+  Object? confirmError;
+  Object? otpError;
+  Object? cancelError;
+
+  final List<String> confirmTokens = [];
+  final List<String> otpCodes = [];
+  final List<String> cancelTokens = [];
+
+  @override
+  Future<AiConfirmResponse> confirm(String token) async {
+    confirmTokens.add(token);
+    if (confirmError != null) throw confirmError!;
+    return confirmResult;
+  }
+
+  @override
+  Future<AiConfirmResponse> confirmWithOtp(String code) async {
+    otpCodes.add(code);
+    if (otpError != null) throw otpError!;
+    return otpResult;
+  }
+
+  @override
+  Future<void> cancel(String token) async {
+    cancelTokens.add(token);
+    if (cancelError != null) throw cancelError!;
+  }
+}
+
+AiConfirmData _confirmData({
+  String action = 'withdraw',
+  String token = 'tok-1',
+}) {
+  return AiConfirmData(
+    action: action,
+    title: '提现确认',
+    fields: const [AiConfirmField(label: '金额', value: '₱500')],
+    confirmToken: token,
+    expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
+    needsOtp: true,
+  );
+}
+
+void main() {
+  ChatViewModel buildViewModel(_FakeGateway gateway) {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final provider = Provider<ChatViewModel>(
+      (ref) => ChatViewModel(
+        'conv-1',
+        ref,
+        gateway: gateway,
+        autoInit: false,
+      ),
+    );
+    return container.read(provider);
+  }
+
+  group('ChatListState.copyWith clearConfirm', () {
+    test('clearConfirm sets confirmData to null', () {
+      final state = ChatListState(confirmData: _confirmData());
+      final cleared = state.copyWith(clearConfirm: true);
+      expect(cleared.confirmData, isNull);
+    });
+
+    test('default copyWith keeps existing confirmData', () {
+      final data = _confirmData();
+      final state = ChatListState(confirmData: data);
+      final copied = state.copyWith(confirmCardStatus: ConfirmCardStatus.success);
+      expect(copied.confirmData, same(data));
+    });
+  });
+
+  group('ChatViewModel token confirm', () {
+    test('successful token confirm closes the card without calling business APIs', () async {
+      final gateway = _FakeGateway()
+        ..confirmResult = const AiConfirmResponse(success: true);
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.confirmAction();
+
+      expect(gateway.confirmTokens, ['tok-1']);
+      expect(vm.state.confirmData, isNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.success);
+    });
+
+    test('needOtp switches the card into awaitingOtp', () async {
+      final gateway = _FakeGateway()
+        ..confirmResult = const AiConfirmResponse(needOtp: true);
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.confirmAction();
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+    });
+
+    test('expired card cannot confirm and does not hit the gateway', () async {
+      final gateway = _FakeGateway();
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+      vm.markConfirmExpired();
+
+      await vm.confirmAction();
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.expired);
+      expect(gateway.confirmTokens, isEmpty);
+    });
+
+    test('confirm failure keeps the card and shows the message', () async {
+      final gateway = _FakeGateway()
+        ..confirmError = const AiActionException('服务繁忙');
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.confirmAction();
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.failed);
+      expect(vm.state.confirmErrorMessage, '服务繁忙');
+    });
+  });
+
+  group('ChatViewModel OTP confirm', () {
+    Future<ChatViewModel> awaitingOtp(_FakeGateway gateway) async {
+      final vm = buildViewModel(gateway);
+      gateway.confirmResult = const AiConfirmResponse(needOtp: true);
+      vm.setConfirm(_confirmData());
+      await vm.confirmAction();
+      return vm;
+    }
+
+    test('correct OTP closes the card', () async {
+      final gateway = _FakeGateway();
+      final vm = await awaitingOtp(gateway);
+      gateway.otpResult = const AiConfirmResponse(success: true);
+
+      await vm.submitConfirmOtp('123456');
+
+      expect(gateway.otpCodes, ['123456']);
+      expect(vm.state.confirmData, isNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.success);
+    });
+
+    test('wrong OTP keeps input state and surfaces an error', () async {
+      final gateway = _FakeGateway();
+      final vm = await awaitingOtp(gateway);
+      gateway.otpError = const AiActionException('验证码错误');
+
+      await vm.submitConfirmOtp('000000');
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+      expect(vm.state.confirmErrorMessage, '验证码错误');
+    });
+
+    test('business failure response keeps awaitingOtp with message', () async {
+      final gateway = _FakeGateway();
+      final vm = await awaitingOtp(gateway);
+      gateway.otpResult = const AiConfirmResponse(
+        success: false,
+        message: '验证码已过期',
+      );
+
+      await vm.submitConfirmOtp('111111');
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+      expect(vm.state.confirmErrorMessage, '验证码已过期');
+    });
+  });
+
+  group('ChatViewModel cancel', () {
+    test('cancel calls the cancel endpoint and closes locally', () async {
+      final gateway = _FakeGateway();
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.cancelConfirm();
+
+      expect(gateway.cancelTokens, ['tok-1']);
+      expect(vm.state.confirmData, isNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.cancelled);
+    });
+
+    test('cancel network failure still closes locally', () async {
+      final gateway = _FakeGateway()..cancelError = Exception('offline');
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.cancelConfirm();
+
+      expect(vm.state.confirmData, isNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.cancelled);
+    });
+  });
+
+  group('ChatViewModel action result', () {
+    test('success result closes the card', () {
+      final vm = buildViewModel(_FakeGateway());
+      vm.setConfirm(_confirmData());
+
+      vm.handleActionResult(
+        AiActionResult(action: 'withdraw', success: true, message: '已提交'),
+      );
+
+      expect(vm.state.confirmData, isNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.success);
+    });
+
+    test('failure result keeps the card and shows the reason', () {
+      final vm = buildViewModel(_FakeGateway());
+      vm.setConfirm(_confirmData());
+
+      vm.handleActionResult(
+        AiActionResult(action: 'withdraw', success: false, message: '余额不足'),
+      );
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.failed);
+      expect(vm.state.confirmErrorMessage, '余额不足');
+    });
+
+    test('unrelated action result is ignored', () {
+      final vm = buildViewModel(_FakeGateway());
+      vm.setConfirm(_confirmData(action: 'withdraw'));
+
+      vm.handleActionResult(
+        AiActionResult(action: 'draw', success: true, message: 'done'),
+      );
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.pending);
+    });
+  });
+}

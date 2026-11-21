@@ -10,6 +10,7 @@ import 'package:flutter_app/core/models/payment.dart';
 import 'package:flutter_app/core/models/region.dart';
 import 'package:flutter_app/ui/chat/models/call_ice_server.dart';
 import 'package:flutter_app/ui/chat/models/conversation.dart';
+import 'package:flutter_app/ui/chat/models/ai_action_model.dart';
 
 import 'package:flutter_app/utils/helper.dart';
 import 'package:flutter_app/core/models/index.dart';
@@ -927,32 +928,36 @@ class Api {
     return true;
   }
 
-  /// AI 确认卡片 → 执行操作
-  /// 根据 action 类型调对应的客户端 API
-  static Future<void> confirmAction(String action, Map<String, dynamic> params) async {
-    switch (action) {
-      case 'withdraw':
-        await walletWithdrawApply(WalletWithdrawApplyDto(
-          amount: (params['amount'] as num).toDouble(),
-          channelId: (params['channelId'] as num).toInt(),
-          account: params['account'] as String? ?? '',
-          accountName: params['accountName'] as String? ?? '',
-        ));
-        break;
-      case 'claim_coupon':
-        await claimCouponApi(params['couponId'] as String);
-        break;
-      case 'redeem_code':
-        await redeemCouponApi(params['code'] as String);
-        break;
-      case 'draw':
-        await luckyDrawExecuteApi(params['ticketId'] as String);
-        break;
-      case 'delete_address':
-        await Http.delete('/api/v1/client/address/delete/${params['addressId']}');
-        break;
-      default:
-        throw Exception('Unknown action: $action');
-    }
+  /// 使用服务端签发的一次性令牌确认 AI 动作。
+  ///
+  /// 客户端不再按动作直调领券/抽奖/地址/提现业务接口，执行参数由服务端保存。
+  static Future<AiConfirmResponse> confirmAiAction(String token) async {
+    final res = await Http.post<dynamic>(
+      '/api/v1/ai/customer/confirm',
+      data: {'token': token},
+    );
+    return AiConfirmResponse.fromJson(_asMap(res));
+  }
+
+  /// 提交提现确认所需的 6 位短信验证码。
+  static Future<AiConfirmResponse> confirmAiActionOtp(String code) async {
+    final res = await Http.post<dynamic>(
+      '/api/v1/ai/customer/confirm/otp',
+      data: {'code': code},
+    );
+    return AiConfirmResponse.fromJson(_asMap(res));
+  }
+
+  /// 取消待执行的卡片动作（服务端消费令牌并置为 CANCELLED）。
+  static Future<void> cancelAiAction(String token) async {
+    await Http.post<dynamic>(
+      '/api/v1/ai/customer/confirm/cancel',
+      data: {'token': token},
+    );
+  }
+
+  static Map<String, dynamic> _asMap(dynamic raw) {
+    if (raw is Map) return Map<String, dynamic>.from(raw);
+    return const {};
   }
 }

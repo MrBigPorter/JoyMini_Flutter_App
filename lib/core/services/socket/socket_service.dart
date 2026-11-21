@@ -141,6 +141,8 @@ mixin SocketDispatcherMixin on _SocketBase {
       case SocketEvents.aiDone:
       case SocketEvents.aiError:
       case SocketEvents.aiTransfer:
+      case SocketEvents.aiConfirm:
+      case SocketEvents.aiActionResult:
         _onAiEvent(type, data);
         break;
 
@@ -184,6 +186,10 @@ class SocketService extends _SocketBase
   factory SocketService() => _instance;
 
   SocketService._internal();
+
+  /// Test seam: route a raw dispatch payload through the real dispatcher.
+  @visibleForTesting
+  void handleDispatchForTest(dynamic payload) => _handleDispatch(payload);
 
   TokenRefreshCallback? onTokenRefreshRequest;
   TokenRefreshCallback? _tokenRefresher;

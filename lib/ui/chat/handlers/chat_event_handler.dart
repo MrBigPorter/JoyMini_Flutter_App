@@ -280,6 +280,27 @@ class ChatEventHandler {
           );
           vmNotifier.setConfirm(confirmData);
           break;
+
+        case SocketEvents.aiActionResult:
+          final result = AiActionResult.fromJson(
+            Map<String, dynamic>.from(data as Map),
+          );
+          debugPrint(
+            '[ChatEventHandler] AI action result: action=${result.action}, '
+            'success=${result.success}, message=${result.message}',
+          );
+          vmNotifier.handleActionResult(result);
+          if (result.message.isNotEmpty) {
+            // 结果消息进入会话（DB 流会驱动气泡渲染）。
+            _saveAiMessage(result.message);
+            _updateListSnapshot(
+              result.message,
+              DateTime.now().millisecondsSinceEpoch,
+            );
+          }
+          _aiResponseBuffer = '';
+          _lastAiStep = '';
+          break;
       }
     } catch (_) {
       // ChatViewModel may not be available yet; fallback to DB-only path
@@ -309,6 +330,10 @@ class ChatEventHandler {
         break;
       case SocketEvents.aiError:
         _aiResponseBuffer = '';
+        break;
+      case SocketEvents.aiActionResult:
+        final message = data['message']?.toString() ?? '';
+        if (message.isNotEmpty) _saveAiMessage(message);
         break;
     }
   }

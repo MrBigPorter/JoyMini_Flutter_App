@@ -213,8 +213,10 @@ class _ChatPageState extends ConsumerState<ChatPage> with ChatPageLogic {
                                 return _buildConfirmCard(
                                   context, chatState,
                                   conversationId: widget.conversationId,
-                                  onClearConfirm: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).clearConfirm(),
+                                  onCancelConfirm: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).cancelConfirm(),
                                   onConfirmAction: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).confirmAction(),
+                                  onSubmitOtp: (code) => ref.read(chatViewModelProvider(widget.conversationId).notifier).submitConfirmOtp(code),
+                                  onExpired: () => ref.read(chatViewModelProvider(widget.conversationId).notifier).markConfirmExpired(),
                                 );
                               }
                               if (hasStreamingBubble) {

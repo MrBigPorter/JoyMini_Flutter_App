@@ -7,6 +7,7 @@ import '../models/chat_ui_model.dart';
 import '../models/conversation.dart';
 import '../providers/conversation_provider.dart';
 import '../repository/message_repository.dart';
+import '../services/ai_action_gateway.dart';
 import '../services/database/local_database_service.dart';
 import '../models/ai_action_model.dart';
 
@@ -49,6 +50,7 @@ class ChatListState {
     ConfirmCardStatus? confirmCardStatus,
     String? confirmErrorMessage,
     bool clearAiError = false,
+    bool clearConfirm = false,
   }) {
     return ChatListState(
       messages: messages ?? this.messages,
@@ -58,7 +60,7 @@ class ChatListState {
       isAiStreaming: isAiStreaming ?? this.isAiStreaming,
       currentAiToken: currentAiToken ?? this.currentAiToken,
       aiStatusText: aiStatusText ?? this.aiStatusText,
-      confirmData: confirmData ?? this.confirmData,
+      confirmData: clearConfirm ? null : (confirmData ?? this.confirmData),
       confirmCardStatus: confirmCardStatus ?? this.confirmCardStatus,
       confirmErrorMessage: clearAiError
           ? null
@@ -70,6 +72,7 @@ class ChatListState {
 class ChatViewModel extends StateNotifier<ChatListState> {
   final String conversationId;
   final Ref ref;
+  final AiActionGateway _gateway;
 
   late final MessageRepository _repo;
 
@@ -78,10 +81,17 @@ class ChatViewModel extends StateNotifier<ChatListState> {
 
   StreamSubscription? _subscription;
   int _currentLimit = 50;
+  bool _otpSubmitting = false;
 
-  ChatViewModel(this.conversationId, this.ref) : super(ChatListState()) {
+  ChatViewModel(
+    this.conversationId,
+    this.ref, {
+    AiActionGateway? gateway,
+    bool autoInit = true,
+  }) : _gateway = gateway ?? const ApiAiActionGateway(),
+       super(ChatListState()) {
     _repo = ref.read(messageRepositoryProvider);
-    _init();
+    if (autoInit) _init();
   }
 
   void _init() async {
@@ -405,32 +415,161 @@ class ChatViewModel extends StateNotifier<ChatListState> {
     state = state.copyWith(
       confirmData: data,
       confirmCardStatus: ConfirmCardStatus.pending,
+      clearAiError: true,
     );
   }
 
+  /// 通过一次性令牌确认动作。提现动作会返回 needOtp，进入验证码输入态。
   Future<void> confirmAction() async {
     final confirm = state.confirmData;
     if (confirm == null) return;
-    state = state.copyWith(confirmCardStatus: ConfirmCardStatus.loading);
+    if (confirm.confirmToken.isEmpty) return;
+    if (state.confirmCardStatus == ConfirmCardStatus.expired ||
+        state.confirmCardStatus == ConfirmCardStatus.loading) {
+      return;
+    }
+
+    state = state.copyWith(
+      confirmCardStatus: ConfirmCardStatus.loading,
+      clearAiError: true,
+    );
+
     try {
-      await Api.confirmAction(confirm.action, confirm.summary);
+      final response = await _gateway.confirm(confirm.confirmToken);
+      if (!mounted) return;
+
+      if (response.needOtp) {
+        state = state.copyWith(
+          confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        );
+        return;
+      }
+
+      if (!response.success) {
+        state = state.copyWith(
+          confirmCardStatus: ConfirmCardStatus.failed,
+          confirmErrorMessage: response.message ?? '操作失败',
+        );
+        return;
+      }
+
       state = state.copyWith(
-        confirmData: null,
         confirmCardStatus: ConfirmCardStatus.success,
+        clearConfirm: true,
       );
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(
         confirmCardStatus: ConfirmCardStatus.failed,
-        confirmErrorMessage: e.toString(),
+        confirmErrorMessage: _errorText(e),
+      );
+    }
+  }
+
+  /// 提交短信验证码。验证失败时保留输入（状态维持 awaitingOtp）。
+  Future<void> submitConfirmOtp(String code) async {
+    final confirm = state.confirmData;
+    if (confirm == null) return;
+    if (state.confirmCardStatus != ConfirmCardStatus.awaitingOtp) return;
+    if (_otpSubmitting) return;
+
+    _otpSubmitting = true;
+    state = state.copyWith(clearAiError: true);
+    try {
+      final response = await _gateway.confirmWithOtp(code);
+      if (!mounted) return;
+
+      if (response.needOtp || !response.success) {
+        state = state.copyWith(
+          confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+          confirmErrorMessage: response.message ?? '验证码错误，请重试',
+        );
+        return;
+      }
+
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.success,
+        clearConfirm: true,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      // 保留卡片与已输入内容，允许在有效期内重试。
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmErrorMessage: _errorText(e),
+      );
+    } finally {
+      _otpSubmitting = false;
+    }
+  }
+
+  /// 取消动作：本地立即关闭卡片，服务端取消为尽力而为（失败也关闭）。
+  Future<void> cancelConfirm() async {
+    final token = state.confirmData?.confirmToken;
+    if (!mounted) return;
+    if (token == null || token.isEmpty) {
+      clearConfirm();
+      return;
+    }
+
+    state = state.copyWith(
+      confirmCardStatus: ConfirmCardStatus.cancelled,
+      clearConfirm: true,
+      clearAiError: true,
+    );
+
+    try {
+      await _gateway.cancel(token);
+    } catch (_) {
+      // 本地已经关闭，网络失败不影响用户。
+    }
+  }
+
+  /// 卡片到期：禁用确认/取消并展示已过期。
+  void markConfirmExpired() {
+    if (!mounted) return;
+    if (state.confirmData == null) return;
+    state = state.copyWith(confirmCardStatus: ConfirmCardStatus.expired);
+  }
+
+  /// 处理服务端 AI_ACTION_RESULT：成功关闭卡片，失败展示可读原因并允许重试。
+  void handleActionResult(AiActionResult result) {
+    if (!mounted) return;
+
+    final confirm = state.confirmData;
+    if (confirm != null &&
+        confirm.action.isNotEmpty &&
+        result.action.isNotEmpty &&
+        confirm.action != result.action) {
+      // 不是当前卡片对应的动作，忽略。
+      return;
+    }
+
+    if (result.success) {
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.success,
+        clearConfirm: true,
+      );
+    } else {
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.failed,
+        confirmErrorMessage: result.message.isNotEmpty ? result.message : '操作失败',
       );
     }
   }
 
   void clearConfirm() {
+    if (!mounted) return;
     state = state.copyWith(
-      confirmData: null,
       confirmCardStatus: ConfirmCardStatus.pending,
+      clearConfirm: true,
+      clearAiError: true,
     );
+  }
+
+  String _errorText(Object error) {
+    if (error is AiActionException) return error.message;
+    return error.toString();
   }
 
   @override

@@ -359,18 +359,22 @@ Widget _buildConfirmCard(
   BuildContext context,
   ChatListState chatState, {
   required String conversationId,
-  required VoidCallback onClearConfirm,
+  required VoidCallback onCancelConfirm,
   required VoidCallback onConfirmAction,
+  required ValueChanged<String> onSubmitOtp,
+  required VoidCallback onExpired,
 }) {
   final confirm = chatState.confirmData;
   if (confirm == null) return const SizedBox.shrink();
   return AiConfirmCard(
-    key: ValueKey('confirm_\${confirm.confirmToken}'),
+    key: ValueKey('confirm_${confirm.confirmToken}'),
     data: confirm,
     status: chatState.confirmCardStatus,
     errorMessage: chatState.confirmErrorMessage,
     onConfirm: onConfirmAction,
-    onCancel: onClearConfirm,
+    onCancel: onCancelConfirm,
+    onSubmitOtp: onSubmitOtp,
+    onExpired: onExpired,
   );
 }
 
