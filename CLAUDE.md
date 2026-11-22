@@ -121,3 +121,11 @@ lib/
 3. Run `dart analyze lib/` before marking done
 4. New files must match project naming (snake_case, PascalCase classes)
 5. Don't over-abstract — simple `if (conversationId == 'ai_chat')` beats a Transport interface with 2 implementations
+
+## Spec Kit 使用规则（按需取用）
+
+- **默认只用 Superpowers**（brainstorming / writing-plans / executing-plans / TDD / verification / code review）。日常开发不跑 Spec Kit 全套流程。
+- **仅当改动涉及跨端或跨仓库契约**（Socket 事件、REST API、DB schema）时，先跑 `/speckit-specify` 产出 `specs/xxx/spec.md`，其中写明验收标准和事件/字段契约。
+- **分支做了一半、需要盘点剩余工作**时，跑 `/speckit-converge` 把缺口追加为任务。
+- 实施、验证、评审仍交给 Superpowers；**不跑** `/speckit-plan`、`/speckit-tasks`、`/speckit-analyze`，不维护 `constitution.md`（规则以本文件为准，避免双份漂移）。
+- `specs/*/tasks.md` 存在时，它是该特性的任务唯一来源：不再生成 `docs/superpowers/plans/`，`executing-plans` 以它为 ledger。
