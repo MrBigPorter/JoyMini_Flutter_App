@@ -21,6 +21,7 @@ class ChatEventHandler {
   final String _currentUserId;
 
   StreamSubscription? _msgSub, _readStatusSub, _recallSub, _aiSub;
+  StreamSubscription? _connectSub;
   StreamSubscription? _debounceSub;
 
   final _readReceiptSubject = PublishSubject<void>();
@@ -58,13 +59,19 @@ class ChatEventHandler {
     debugPrint("💬 [ChatEventHandler] Initialization completed");
   }
 
+  /// Test seam: wire subscriptions and room-join logic without network/DB writes.
+  @visibleForTesting
+  void initForTest() {
+    _setupSubscriptions();
+    _setupJoinRoomLogic();
+  }
+
   void dispose() {
     debugPrint("[ChatEventHandler] Disposing: $conversationId");
     // DirectChatSettingsPage [关键修复 2] 立即设为 true，阻断后续异步执行
     _isDisposed = true;
 
     try {
-      _socketService.socket?.off('connect');
       _socketService.socket?.emit(SocketEvents.leaveChat, {
         'conversationId': conversationId,
       });
@@ -74,6 +81,7 @@ class ChatEventHandler {
     _readStatusSub?.cancel();
     _recallSub?.cancel();
     _aiSub?.cancel();
+    _connectSub?.cancel();
     _debounceSub?.cancel();
     _readReceiptSubject.close();
   }
@@ -84,15 +92,16 @@ class ChatEventHandler {
 
   void _setupJoinRoomLogic() {
     if (_isDisposed) return;
-    final socket = _socketService.socket;
 
-    socket?.on('connect', (_) {
+    // The underlying IO.Socket instance may be replaced on token refresh.
+    // Listen to the service-level signal instead of one socket instance.
+    _connectSub = _socketService.onConnected.listen((_) {
       if (_isDisposed) return;
       debugPrint(" [WS] Socket reconnected, re-joining room: $conversationId");
       _joinRoom(triggerSync: true);
     });
 
-    if (socket?.connected == true) {
+    if (_socketService.socket?.connected == true) {
       _joinRoom(triggerSync: false);
     }
   }

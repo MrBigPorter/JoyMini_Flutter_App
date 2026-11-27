@@ -192,6 +192,12 @@ class SocketService extends _SocketBase
   @visibleForTesting
   void handleDispatchForTest(dynamic payload) => _handleDispatch(payload);
 
+  /// Test seam: simulate the underlying socket reaching "connected".
+  @visibleForTesting
+  void triggerConnectedForTest() {
+    if (!_connectController.isClosed) _connectController.add(null);
+  }
+
   TokenRefreshCallback? onTokenRefreshRequest;
   TokenRefreshCallback? _tokenRefresher;
   bool _isInitializing = false;
