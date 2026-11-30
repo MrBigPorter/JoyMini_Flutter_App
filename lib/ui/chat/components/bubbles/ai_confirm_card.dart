@@ -1,15 +1,24 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import '../../models/ai_action_model.dart';
 
-/// 确认卡片组件 — 显示操作详情 + [确认] [取消] 按钮
-class AiConfirmCard extends StatelessWidget {
+/// 确认卡片组件 — 渲染服务端下发的 title + fields，并提供 [确认] [取消]；
+/// 需要 OTP 时切换为 6 位验证码输入态。
+class AiConfirmCard extends StatefulWidget {
   final AiConfirmData data;
   final ConfirmCardStatus status;
   final VoidCallback onConfirm;
   final VoidCallback onCancel;
+  final ValueChanged<String>? onSubmitOtp;
+  final VoidCallback? onExpired;
+  final VoidCallback? onResendOtp;
+  final VoidCallback? onOtpChanged;
   final String? errorMessage;
-  final ValueChanged<String>? onOtpSubmit; // 提现 OTP 验证码提交回调
+  /// 验证码有效期（epoch ms）；0 表示未知。
+  final int otpExpiresAt;
 
   const AiConfirmCard({
     super.key,
@@ -17,12 +26,154 @@ class AiConfirmCard extends StatelessWidget {
     required this.status,
     required this.onConfirm,
     required this.onCancel,
+    this.onSubmitOtp,
+    this.onExpired,
+    this.onResendOtp,
+    this.onOtpChanged,
     this.errorMessage,
-    this.onOtpSubmit,
+    this.otpExpiresAt = 0,
   });
 
   @override
+  State<AiConfirmCard> createState() => _AiConfirmCardState();
+}
+
+class _AiConfirmCardState extends State<AiConfirmCard> {
+  Timer? _expiryTimer;
+  Timer? _otpTimer;
+  Timer? _resendTimer;
+  bool _locallyExpired = false;
+  int _otpRemainingMs = 0;
+  int _resendCooldown = 0;
+  bool _inputEdited = false;
+  String? _lastError;
+  final TextEditingController _otpController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _lastError = widget.errorMessage;
+    _scheduleExpiry();
+    _syncOtpCountdown();
+  }
+
+  @override
+  void didUpdateWidget(covariant AiConfirmCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.errorMessage != widget.errorMessage &&
+        widget.errorMessage != null) {
+      _inputEdited = false;
+    }
+    if (oldWidget.otpExpiresAt != widget.otpExpiresAt) {
+      _syncOtpCountdown();
+    }
+    if (oldWidget.data.confirmToken != widget.data.confirmToken ||
+        oldWidget.data.expiresAt != widget.data.expiresAt) {
+      _locallyExpired = false;
+      _otpController.clear();
+      _scheduleExpiry();
+      return;
+    }
+
+    // 已进入验证码阶段：卡片 token 的 60s 有效期不再约束 OTP。
+    // 服务端 pending 任务有自己的有效期（≥ OTP 有效期），到点由提交结果反馈。
+    final wasOtp = _isOtpPhase(oldWidget.status);
+    final isOtp = _isOtpPhase(widget.status);
+    if (isOtp && !wasOtp) {
+      _expiryTimer?.cancel();
+      _expiryTimer = null;
+      _locallyExpired = false;
+    }
+  }
+
+  bool _isOtpPhase(ConfirmCardStatus status) =>
+      status == ConfirmCardStatus.awaitingOtp ||
+      status == ConfirmCardStatus.otpSubmitting;
+
+  void _syncOtpCountdown() {
+    _otpTimer?.cancel();
+    _otpTimer = null;
+    if (!_isOtpPhase(widget.status) || widget.otpExpiresAt <= 0) {
+      _otpRemainingMs = 0;
+      return;
+    }
+    void tick() {
+      if (!mounted) return;
+      final remaining = widget.otpExpiresAt - DateTime.now().millisecondsSinceEpoch;
+      setState(() => _otpRemainingMs = remaining > 0 ? remaining : 0);
+      if (remaining <= 0) {
+        _otpTimer?.cancel();
+        _otpTimer = null;
+      }
+    }
+    tick();
+    _otpTimer = Timer.periodic(const Duration(seconds: 1), (_) => tick());
+  }
+
+  bool get _otpExpired =>
+      _isOtpPhase(widget.status) &&
+      widget.otpExpiresAt > 0 &&
+      _otpRemainingMs <= 0;
+
+  String get _otpRemainingText {
+    final seconds = (_otpRemainingMs / 1000).ceil();
+    return '验证码 ${seconds}s 后失效';
+  }
+
+  void _startResendCooldown() {
+    _resendTimer?.cancel();
+    _resendCooldown = 60;
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) return;
+      setState(() => _resendCooldown -= 1);
+      if (_resendCooldown <= 0) timer.cancel();
+    });
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    _otpTimer?.cancel();
+    _resendTimer?.cancel();
+    _otpController.dispose();
+    super.dispose();
+  }
+
+  bool get _isExpired =>
+      _locallyExpired || widget.status == ConfirmCardStatus.expired;
+
+  void _scheduleExpiry() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+
+    // 验证码阶段由服务端 pending 有效期决定，不再使用卡片 token 的过期时间。
+    if (widget.status == ConfirmCardStatus.awaitingOtp) return;
+
+    final expiresAt = widget.data.expiresAt;
+    if (expiresAt <= 0) return;
+
+    final remaining = expiresAt - DateTime.now().millisecondsSinceEpoch;
+    if (remaining <= 0) {
+      _locallyExpired = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onExpired?.call();
+      });
+      return;
+    }
+
+    _expiryTimer = Timer(Duration(milliseconds: remaining), () {
+      if (!mounted) return;
+      // 计时器触发前用户已确认并进入验证码阶段，则不判过期。
+      if (widget.status == ConfirmCardStatus.awaitingOtp) return;
+      setState(() => _locallyExpired = true);
+      widget.onExpired?.call();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 8.h),
       child: Row(
@@ -34,11 +185,11 @@ class AiConfirmCard extends StatelessWidget {
             height: 40.w,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(6.r),
-              color: const Color(0xFFF5F5F5),
+              color: cs.surfaceContainerHighest,
             ),
             child: Icon(
               Icons.support_agent,
-              color: const Color(0xFF9E9E9E),
+              color: cs.onSurfaceVariant,
               size: 24.sp,
             ),
           ),
@@ -48,15 +199,18 @@ class AiConfirmCard extends StatelessWidget {
             child: Container(
               padding: EdgeInsets.all(12.w),
               decoration: BoxDecoration(
-                color: Colors.white,
+                color: cs.surfaceContainerHigh,
                 borderRadius: BorderRadius.circular(12.r),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.04),
-                    offset: const Offset(0, 1),
-                    blurRadius: 4,
-                  ),
-                ],
+                border: Border.all(color: cs.outlineVariant.withOpacity(0.4)),
+                boxShadow: isDark
+                    ? null
+                    : [
+                        BoxShadow(
+                          color: Colors.black.withOpacity(0.04),
+                          offset: const Offset(0, 1),
+                          blurRadius: 4,
+                        ),
+                      ],
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -68,7 +222,7 @@ class AiConfirmCard extends StatelessWidget {
                   SizedBox(height: 8.h),
                   _buildStatusBar(),
                   SizedBox(height: 8.h),
-                  _buildButtons(),
+                  _buildActionArea(),
                 ],
               ),
             ),
@@ -81,40 +235,54 @@ class AiConfirmCard extends StatelessWidget {
   Widget _buildHeader() {
     return Row(
       children: [
-        Icon(_actionIcon, size: 18.sp),
+        Icon(
+          _actionIcon,
+          size: 18.sp,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
         SizedBox(width: 4.w),
-        Text(
-          _actionTitle,
-          style: TextStyle(fontSize: 14.sp, fontWeight: FontWeight.bold),
+        Flexible(
+          child: Text(
+            widget.data.displayTitle,
+            style: TextStyle(
+              fontSize: 15.sp,
+              fontWeight: FontWeight.w600,
+              color: Theme.of(context).colorScheme.onSurface,
+            ),
+          ),
         ),
       ],
     );
   }
 
   Widget _buildParams() {
-    final entries = _paramEntries;
-    if (entries.isEmpty) return const SizedBox.shrink();
+    final fields = widget.data.displayFields;
+    if (fields.isEmpty) return const SizedBox.shrink();
     return Column(
-      children: entries
+      children: fields
           .map(
-            (e) => Padding(
+            (field) => Padding(
               padding: EdgeInsets.symmetric(vertical: 2.h),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SizedBox(
                     width: 64.w,
                     child: Text(
-                      e.label,
+                      field.label,
                       style: TextStyle(
                         fontSize: 12.sp,
-                        color: Colors.grey[500],
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
                   Expanded(
                     child: Text(
-                      e.value,
-                      style: TextStyle(fontSize: 13.sp, color: Colors.black87),
+                      field.value,
+                      style: TextStyle(
+                        fontSize: 14.sp,
+                        color: Theme.of(context).colorScheme.onSurface,
+                      ),
                     ),
                   ),
                 ],
@@ -126,11 +294,24 @@ class AiConfirmCard extends StatelessWidget {
   }
 
   Widget _buildStatusBar() {
-    switch (status) {
+    if (_isExpired) {
+      return Text(
+        '已过期，请让 AI 重新发起',
+        style: TextStyle(
+          fontSize: 11.sp,
+          color: Theme.of(context).colorScheme.tertiary,
+        ),
+      );
+    }
+
+    switch (widget.status) {
       case ConfirmCardStatus.expired:
         return Text(
           '已过期，请让 AI 重新发起',
-          style: TextStyle(fontSize: 11.sp, color: Colors.orange),
+          style: TextStyle(
+            fontSize: 11.sp,
+            color: Theme.of(context).colorScheme.tertiary,
+          ),
         );
       case ConfirmCardStatus.loading:
         return Row(
@@ -138,65 +319,84 @@ class AiConfirmCard extends StatelessWidget {
             SizedBox(
               width: 12.w,
               height: 12.w,
-              child: CircularProgressIndicator(strokeWidth: 2),
+              child: const CircularProgressIndicator(strokeWidth: 2),
             ),
             SizedBox(width: 6.w),
             Text(
               '处理中...',
-              style: TextStyle(fontSize: 11.sp, color: Colors.grey[500]),
+              style: TextStyle(
+                fontSize: 11.sp,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
             ),
           ],
         );
       case ConfirmCardStatus.failed:
         return Text(
-          errorMessage ?? '操作失败',
-          style: TextStyle(fontSize: 11.sp, color: Colors.red),
+          widget.errorMessage ?? '操作失败',
+          style: TextStyle(
+            fontSize: 11.sp,
+            color: Theme.of(context).colorScheme.error,
+          ),
         );
       case ConfirmCardStatus.success:
       case ConfirmCardStatus.cancelled:
+      case ConfirmCardStatus.awaitingOtp:
+      case ConfirmCardStatus.otpSubmitting:
         return const SizedBox.shrink();
       case ConfirmCardStatus.pending:
         return Text(
-          '请在 60 秒内确认',
-          style: TextStyle(fontSize: 11.sp, color: Colors.grey[400]),
-        );
-      case ConfirmCardStatus.needOtp:
-        return Text(
-          'Please enter the OTP code sent to your registered mobile number to complete the withdrawal.Valid for 60 seconds.',
-          style: TextStyle(fontSize: 11.sp, color: Colors.grey[500]),
+          '请在有效期内确认',
+          style: TextStyle(
+            fontSize: 11.sp,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         );
     }
   }
 
+  Widget _buildActionArea() {
+    if (_isExpired) return _buildButtons();
+    if (_isOtpPhase(widget.status)) return _buildOtpSection();
+    return _buildButtons();
+  }
+
   Widget _buildButtons() {
-    if (status == ConfirmCardStatus.needOtp) {
-      return _OtpInput(onSubmit: (code) => onOtpSubmit?.call(code));
-    }
-    final disabled =
-        status == ConfirmCardStatus.expired ||
-        status == ConfirmCardStatus.loading;
+    final disabled = _isExpired ||
+        widget.status == ConfirmCardStatus.loading ||
+        widget.status == ConfirmCardStatus.success ||
+        widget.status == ConfirmCardStatus.cancelled;
     return Row(
       children: [
         Expanded(
           child: SizedBox(
-            height: 36.h,
+            height: 44.h,
             child: OutlinedButton(
-              onPressed: disabled ? null : onCancel,
-              child: Text('取消', style: TextStyle(fontSize: 13.sp)),
+              onPressed: disabled ? null : widget.onCancel,
+              child: Text('取消', style: TextStyle(fontSize: 14.sp)),
             ),
           ),
         ),
         SizedBox(width: 8.w),
         Expanded(
           child: SizedBox(
-            height: 36.h,
+            height: 44.h,
             child: ElevatedButton(
-              onPressed: disabled ? null : onConfirm,
+              onPressed: disabled ? null : widget.onConfirm,
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF95EC69),
-                foregroundColor: Colors.black87,
+                backgroundColor: Theme.of(context).colorScheme.primary,
+                foregroundColor: Theme.of(context).colorScheme.onPrimary,
               ),
-              child: Text('确认', style: TextStyle(fontSize: 13.sp)),
+              child: widget.status == ConfirmCardStatus.loading
+                  ? SizedBox(
+                      width: 16.w,
+                      height: 16.w,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Theme.of(context).colorScheme.onPrimary,
+                      ),
+                    )
+                  : Text('确认', style: TextStyle(fontSize: 14.sp)),
             ),
           ),
         ),
@@ -204,8 +404,149 @@ class AiConfirmCard extends StatelessWidget {
     );
   }
 
+  Widget _buildOtpSection() {
+    final submitting = widget.status == ConfirmCardStatus.otpSubmitting;
+    final expired = _otpExpired;
+    final canSubmit = !submitting &&
+        !expired &&
+        _otpController.text.length == 6;
+    final hasError = widget.errorMessage != null && !_inputEdited;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '请输入 6 位短信验证码',
+                style: TextStyle(
+                  fontSize: 12.sp,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            if (widget.otpExpiresAt > 0)
+              Text(
+                expired ? '验证码已失效' : _otpRemainingText,
+                style: TextStyle(
+                  fontSize: 11.sp,
+                  color: expired
+                      ? Theme.of(context).colorScheme.error
+                      : Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+          ],
+        ),
+        SizedBox(height: 6.h),
+        Row(
+          children: [
+            Expanded(
+              child: SizedBox(
+                height: 44.h,
+                child: TextField(
+                  controller: _otpController,
+                  enabled: !submitting,
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.done,
+                  autofillHints: const [AutofillHints.oneTimeCode],
+                  maxLength: 6,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                    LengthLimitingTextInputFormatter(6),
+                  ],
+                  onChanged: (_) {
+                    setState(() => _inputEdited = true);
+                    widget.onOtpChanged?.call();
+                  },
+                  onSubmitted: canSubmit
+                      ? (_) => widget.onSubmitOtp?.call(_otpController.text)
+                      : null,
+                  style: TextStyle(
+                    fontSize: 16.sp,
+                    color: Theme.of(context).colorScheme.onSurface,
+                  ),
+                  decoration: InputDecoration(
+                    counterText: '',
+                    isDense: true,
+                    hintText: '验证码',
+                    hintStyle: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10.w,
+                      vertical: 8.h,
+                    ),
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ),
+            ),
+            SizedBox(width: 8.w),
+            SizedBox(
+              height: 44.h,
+              child: ElevatedButton(
+                onPressed: canSubmit
+                    ? () => widget.onSubmitOtp?.call(_otpController.text)
+                    : null,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Theme.of(context).colorScheme.primary,
+                  foregroundColor: Theme.of(context).colorScheme.onPrimary,
+                ),
+                child: submitting
+                    ? SizedBox(
+                        width: 16.w,
+                        height: 16.w,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Theme.of(context).colorScheme.onPrimary,
+                        ),
+                      )
+                    : Text('提交', style: TextStyle(fontSize: 14.sp)),
+              ),
+            ),
+          ],
+        ),
+        SizedBox(height: 2.h),
+        Row(
+          children: [
+            TextButton(
+              onPressed: submitting || _resendCooldown > 0
+                  ? null
+                  : () {
+                      _startResendCooldown();
+                      widget.onResendOtp?.call();
+                    },
+              child: Text(
+                _resendCooldown > 0
+                    ? '重新发送(${_resendCooldown}s)'
+                    : '重新发送',
+                style: TextStyle(fontSize: 12.sp),
+              ),
+            ),
+            const Spacer(),
+            TextButton(
+              onPressed: submitting ? null : widget.onCancel,
+              child: Text('取消', style: TextStyle(fontSize: 12.sp)),
+            ),
+          ],
+        ),
+        if (hasError) ...[
+          SizedBox(height: 4.h),
+          Text(
+            widget.errorMessage!,
+            style: TextStyle(
+              fontSize: 11.sp,
+              color: Theme.of(context).colorScheme.error,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   IconData get _actionIcon {
-    switch (data.action) {
+    switch (widget.data.action) {
       case 'withdraw':
         return Icons.account_balance;
       case 'claim_coupon':
@@ -219,107 +560,5 @@ class AiConfirmCard extends StatelessWidget {
       default:
         return Icons.description;
     }
-  }
-
-  String get _actionTitle {
-    switch (data.action) {
-      case 'withdraw':
-        return '提现确认';
-      case 'claim_coupon':
-        return '领券确认';
-      case 'redeem_code':
-        return '兑换码确认';
-      case 'draw':
-        return '抽奖确认';
-      case 'delete_address':
-        return '删除地址确认';
-      default:
-        return '操作确认';
-    }
-  }
-
-  List<_ParamEntry> get _paramEntries {
-    switch (data.action) {
-      case 'withdraw':
-        return [
-          _ParamEntry('金额', data.summary['amount']?.toString() ?? ''),
-          _ParamEntry('渠道', data.summary['channelId']?.toString() ?? ''),
-          _ParamEntry('账号', data.summary['account']?.toString() ?? ''),
-          _ParamEntry('户主', data.summary['accountName']?.toString() ?? ''),
-          _ParamEntry('手续费', data.summary['fee']?.toString() ?? ''),
-          _ParamEntry('到账', data.summary['netAmount']?.toString() ?? ''),
-        ];
-      case 'claim_coupon':
-        return [_ParamEntry('优惠券', data.summary['couponId']?.toString() ?? '')];
-      case 'redeem_code':
-        return [_ParamEntry('兑换码', data.summary['code']?.toString() ?? '')];
-      case 'draw':
-        return [_ParamEntry('抽奖券', data.summary['ticketId']?.toString() ?? '')];
-      case 'delete_address':
-        return [_ParamEntry('地址', data.summary['addressId']?.toString() ?? '')];
-      default:
-        return [];
-    }
-  }
-}
-
-class _ParamEntry {
-  final String label;
-  final String value;
-  _ParamEntry(this.label, this.value);
-}
-
-/// 验证码输入框 — 自己管 controller，提交时把码回调出去
-class _OtpInput extends StatefulWidget {
-  final ValueChanged<String> onSubmit;
-  const _OtpInput({required this.onSubmit});
-
-  @override
-  State<_OtpInput> createState() => _OtpInputState();
-}
-
-class _OtpInputState extends State<_OtpInput> {
-  final _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(
-          child: TextField(
-            controller: _controller,
-            keyboardType: TextInputType.number,
-            maxLength: 6,
-            decoration: InputDecoration(
-              hintText: 'Please enter the OTP code',
-              counterText: '',
-              isDense: true,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6.r),
-              ),
-              contentPadding: EdgeInsets.symmetric(
-                horizontal: 8.w,
-                vertical: 4.h,
-              ),
-            ),
-          ),
-        ),
-        SizedBox(width: 8.w),
-        ElevatedButton(
-          onPressed: () => widget.onSubmit(_controller.text.trim()),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF95EC69),
-            foregroundColor: Colors.black87,
-          ),
-          child: Text('Submit', style: TextStyle(fontSize: 13.sp)),
-        ),
-      ],
-    );
   }
 }

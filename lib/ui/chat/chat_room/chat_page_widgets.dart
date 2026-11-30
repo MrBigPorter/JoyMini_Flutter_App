@@ -246,11 +246,7 @@ Widget _buildStreamingBubble(BuildContext context, ChatListState chatState) {
             borderRadius: BorderRadius.circular(6.r),
             color: const Color(0xFFF5F5F5),
           ),
-          child: Icon(
-            Icons.support_agent,
-            color: const Color(0xFF9E9E9E),
-            size: 24.sp,
-          ),
+          child: Icon(Icons.support_agent, color: const Color(0xFF9E9E9E), size: 24.sp),
         ),
         // Bubble content
         Flexible(
@@ -363,20 +359,27 @@ Widget _buildConfirmCard(
   BuildContext context,
   ChatListState chatState, {
   required String conversationId,
-  required VoidCallback onClearConfirm,
+  required VoidCallback onCancelConfirm,
   required VoidCallback onConfirmAction,
-  required ValueChanged<String> onOtpSubmit,
+  required ValueChanged<String> onSubmitOtp,
+  required VoidCallback onExpired,
+  required VoidCallback onResendOtp,
+  required VoidCallback onOtpChanged,
 }) {
   final confirm = chatState.confirmData;
   if (confirm == null) return const SizedBox.shrink();
   return AiConfirmCard(
-    key: ValueKey('confirm_\${confirm.confirmToken}'),
+    key: ValueKey('confirm_${confirm.confirmToken}'),
     data: confirm,
     status: chatState.confirmCardStatus,
     errorMessage: chatState.confirmErrorMessage,
     onConfirm: onConfirmAction,
-    onCancel: onClearConfirm,
-    onOtpSubmit: onOtpSubmit,
+    onCancel: onCancelConfirm,
+    onSubmitOtp: onSubmitOtp,
+    onExpired: onExpired,
+    onResendOtp: onResendOtp,
+    onOtpChanged: onOtpChanged,
+    otpExpiresAt: chatState.confirmOtpExpiresAt,
   );
 }
 
