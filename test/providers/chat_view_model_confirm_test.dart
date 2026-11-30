@@ -142,6 +142,38 @@ void main() {
       expect(vm.state.confirmCardStatus, ConfirmCardStatus.failed);
       expect(vm.state.confirmErrorMessage, '服务繁忙');
     });
+
+    test('token invalid/expired is terminal: card goes expired and cannot retry',
+        () async {
+      final gateway = _FakeGateway()
+        ..confirmError =
+            const AiActionException('Confirm token invalid or expired');
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.confirmAction();
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.expired);
+
+      // 再点一次不应再打网关（按钮已禁用）。
+      await vm.confirmAction();
+      expect(gateway.confirmTokens, ['tok-1']);
+    });
+
+    test('success=false with terminal token message also goes expired', () async {
+      final gateway = _FakeGateway()
+        ..confirmResult = const AiConfirmResponse(
+          success: false,
+          message: 'Confirm token invalid or expired',
+        );
+      final vm = buildViewModel(gateway);
+      vm.setConfirm(_confirmData());
+
+      await vm.confirmAction();
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.expired);
+    });
   });
 
   group('ChatViewModel OTP confirm', () {

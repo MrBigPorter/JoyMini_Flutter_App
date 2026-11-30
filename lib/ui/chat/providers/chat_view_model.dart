@@ -468,7 +468,9 @@ class ChatViewModel extends StateNotifier<ChatListState> {
 
       if (!response.success) {
         state = state.copyWith(
-          confirmCardStatus: ConfirmCardStatus.failed,
+          confirmCardStatus: _isConfirmTokenTerminal(response.message)
+              ? ConfirmCardStatus.expired
+              : ConfirmCardStatus.failed,
           confirmErrorMessage: response.message ?? '操作失败',
         );
         return;
@@ -480,9 +482,12 @@ class ChatViewModel extends StateNotifier<ChatListState> {
       );
     } catch (e) {
       if (!mounted) return;
+      final text = _errorText(e);
       state = state.copyWith(
-        confirmCardStatus: ConfirmCardStatus.failed,
-        confirmErrorMessage: _errorText(e),
+        confirmCardStatus: _isConfirmTokenTerminal(text)
+            ? ConfirmCardStatus.expired
+            : ConfirmCardStatus.failed,
+        confirmErrorMessage: text,
       );
     }
   }
@@ -634,6 +639,14 @@ class ChatViewModel extends StateNotifier<ChatListState> {
   String _errorText(Object error) {
     if (error is AiActionException) return error.message;
     return error.toString();
+  }
+
+  /// 确认令牌失效/过期是终态错误：再点只会得到同一个 400，
+  /// 应把卡片置为 expired（按钮禁用），而不是可重试的 failed。
+  bool _isConfirmTokenTerminal(String? message) {
+    final text = (message ?? '').toLowerCase();
+    return text.contains('confirm token') &&
+        (text.contains('invalid') || text.contains('expired'));
   }
 
   @override
