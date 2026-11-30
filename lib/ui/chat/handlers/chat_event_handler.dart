@@ -21,6 +21,7 @@ class ChatEventHandler {
   final String _currentUserId;
 
   StreamSubscription? _msgSub, _readStatusSub, _recallSub, _aiSub;
+  StreamSubscription? _connectSub;
   StreamSubscription? _debounceSub;
 
   final _readReceiptSubject = PublishSubject<void>();
@@ -54,8 +55,20 @@ class ChatEventHandler {
     _setupReadReceiptDebounce();
     _setupJoinRoomLogic();
 
+    // 进入会话时补拉一次未完成的确认卡片：ai_confirm 只发一次，
+    // 用户不在页面或事件在途丢失时没有别的补偿路径。
+    Future.microtask(_recoverPendingCard);
+
     Future.microtask(() => markAsRead());
     debugPrint("💬 [ChatEventHandler] Initialization completed");
+  }
+
+  /// Test seam: wire subscriptions and room-join logic without network/DB writes.
+  @visibleForTesting
+  void initForTest() {
+    _setupSubscriptions();
+    _setupJoinRoomLogic();
+    Future.microtask(_recoverPendingCard);
   }
 
   void dispose() {
@@ -64,7 +77,6 @@ class ChatEventHandler {
     _isDisposed = true;
 
     try {
-      _socketService.socket?.off('connect');
       _socketService.socket?.emit(SocketEvents.leaveChat, {
         'conversationId': conversationId,
       });
@@ -74,6 +86,7 @@ class ChatEventHandler {
     _readStatusSub?.cancel();
     _recallSub?.cancel();
     _aiSub?.cancel();
+    _connectSub?.cancel();
     _debounceSub?.cancel();
     _readReceiptSubject.close();
   }
@@ -84,15 +97,18 @@ class ChatEventHandler {
 
   void _setupJoinRoomLogic() {
     if (_isDisposed) return;
-    final socket = _socketService.socket;
 
-    socket?.on('connect', (_) {
+    // The underlying IO.Socket instance may be replaced on token refresh.
+    // Listen to the service-level signal instead of one socket instance.
+    _connectSub = _socketService.onConnected.listen((_) {
       if (_isDisposed) return;
       debugPrint(" [WS] Socket reconnected, re-joining room: $conversationId");
       _joinRoom(triggerSync: true);
+      // 重连时同样补拉：断线期间到达的 ai_confirm 已经丢了。
+      Future.microtask(_recoverPendingCard);
     });
 
-    if (socket?.connected == true) {
+    if (_socketService.socket?.connected == true) {
       _joinRoom(triggerSync: false);
     }
   }
@@ -129,6 +145,23 @@ class ChatEventHandler {
     );
     _recallSub = _socketService.recallEventStream.listen(_onMessageRecalled);
     _aiSub = _socketService.aiEventStream.listen(_onAiEvent);
+  }
+
+  /// 请求 view model 从服务端补拉未完成动作。仅尽力而为：失败只记日志。
+  ///
+  /// 卡片状态机与网关都在 view model 里，这里只负责在正确的时机触发。
+  void _recoverPendingCard() {
+    if (_isDisposed) return;
+    try {
+      final notifier = _ref.read(
+        chatViewModelProvider(conversationId).notifier,
+      );
+      notifier.recoverPendingCard().catchError((Object e) {
+        debugPrint('[ChatEventHandler] Recover pending card failed: $e');
+      });
+    } catch (e) {
+      debugPrint('[ChatEventHandler] Recover pending card unavailable: $e');
+    }
   }
 
   // ===========================================================================
@@ -203,6 +236,15 @@ class ChatEventHandler {
     final data = payload['data'] as Map<String, dynamic>?;
     if (type == null || data == null) return;
 
+    // AI 事件走用户私有房间：同一账号双开两个聊天页时，事件会同时到达
+    // 两个 handler。带 conversationId 的事件必须按会话过滤，避免串卡。
+    final eventConversationId = data['conversationId']?.toString();
+    if (eventConversationId != null &&
+        eventConversationId.isNotEmpty &&
+        eventConversationId != conversationId) {
+      return;
+    }
+
     try {
       final vmNotifier = _ref.read(
         chatViewModelProvider(conversationId).notifier,
@@ -257,8 +299,25 @@ class ChatEventHandler {
           );
           _aiResponseBuffer = '';
           _lastAiStep = '';
+          vmNotifier.setHandoffBanner(
+            data['mode'] == 'offline'
+                ? '客服暂时不在线，可以先留言，我们会尽快联系您'
+                : '已转人工，客服会尽快回复',
+          );
           _updateListSnapshot(
-            'Transferred to human agent',
+            data['mode'] == 'offline' ? '客服暂时不在线' : '已转人工',
+            DateTime.now().millisecondsSinceEpoch,
+          );
+          break;
+
+        case SocketEvents.aiHandoffReturned:
+          debugPrint('[ChatEventHandler] AI handoff returned');
+          vmNotifier.clearAiStreaming();
+          vmNotifier.setHandoffBanner('人工服务已结束，AI 继续');
+          _aiResponseBuffer = '';
+          _lastAiStep = '';
+          _updateListSnapshot(
+            'AI 继续为您服务',
             DateTime.now().millisecondsSinceEpoch,
           );
           break;
@@ -279,6 +338,21 @@ class ChatEventHandler {
             Map<String, dynamic>.from(data as Map),
           );
           vmNotifier.setConfirm(confirmData);
+          break;
+
+        case SocketEvents.aiActionResult:
+          final result = AiActionResult.fromJson(
+            Map<String, dynamic>.from(data as Map),
+          );
+          debugPrint(
+            '[ChatEventHandler] AI action result: action=${result.action}, '
+            'success=${result.success}, message=${result.message}',
+          );
+          vmNotifier.handleActionResult(result);
+          // 结果消息由服务端落 ChatMessage 后走统一消息通道，这里不再本地写一份，
+          // 否则会出现两条一样的消息。
+          _aiResponseBuffer = '';
+          _lastAiStep = '';
           break;
       }
     } catch (_) {
@@ -309,6 +383,10 @@ class ChatEventHandler {
         break;
       case SocketEvents.aiError:
         _aiResponseBuffer = '';
+        break;
+      case SocketEvents.aiActionResult:
+        final message = data['message']?.toString() ?? '';
+        if (message.isNotEmpty) _saveAiMessage(message);
         break;
     }
   }

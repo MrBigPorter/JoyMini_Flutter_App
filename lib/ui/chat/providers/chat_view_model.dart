@@ -7,6 +7,7 @@ import '../models/chat_ui_model.dart';
 import '../models/conversation.dart';
 import '../providers/conversation_provider.dart';
 import '../repository/message_repository.dart';
+import '../services/ai_action_gateway.dart';
 import '../services/database/local_database_service.dart';
 import '../models/ai_action_model.dart';
 
@@ -23,6 +24,10 @@ class ChatListState {
   final AiConfirmData? confirmData;
   final ConfirmCardStatus confirmCardStatus;
   final String? confirmErrorMessage;
+  /// 提现验证码有效期（epoch ms）；0 表示不适用。
+  final int confirmOtpExpiresAt;
+  /// 人工交接横幅：null=不显示；文案由事件设置。
+  final String? handoffBanner;
 
   ChatListState({
     this.messages = const [],
@@ -35,6 +40,8 @@ class ChatListState {
     this.confirmData = null,
     this.confirmCardStatus = ConfirmCardStatus.pending,
     this.confirmErrorMessage = null,
+    this.confirmOtpExpiresAt = 0,
+    this.handoffBanner,
   });
 
   ChatListState copyWith({
@@ -48,7 +55,11 @@ class ChatListState {
     AiConfirmData? confirmData,
     ConfirmCardStatus? confirmCardStatus,
     String? confirmErrorMessage,
+    int? confirmOtpExpiresAt,
+    String? handoffBanner,
+    bool clearHandoffBanner = false,
     bool clearAiError = false,
+    bool clearConfirm = false,
   }) {
     return ChatListState(
       messages: messages ?? this.messages,
@@ -58,11 +69,17 @@ class ChatListState {
       isAiStreaming: isAiStreaming ?? this.isAiStreaming,
       currentAiToken: currentAiToken ?? this.currentAiToken,
       aiStatusText: aiStatusText ?? this.aiStatusText,
-      confirmData: confirmData ?? this.confirmData,
+      confirmData: clearConfirm ? null : (confirmData ?? this.confirmData),
       confirmCardStatus: confirmCardStatus ?? this.confirmCardStatus,
       confirmErrorMessage: clearAiError
           ? null
           : (confirmErrorMessage ?? this.confirmErrorMessage),
+      confirmOtpExpiresAt: clearConfirm
+          ? 0
+          : (confirmOtpExpiresAt ?? this.confirmOtpExpiresAt),
+      handoffBanner: clearHandoffBanner
+          ? null
+          : (handoffBanner ?? this.handoffBanner),
     );
   }
 }
@@ -70,6 +87,7 @@ class ChatListState {
 class ChatViewModel extends StateNotifier<ChatListState> {
   final String conversationId;
   final Ref ref;
+  final AiActionGateway _gateway;
 
   late final MessageRepository _repo;
 
@@ -78,11 +96,17 @@ class ChatViewModel extends StateNotifier<ChatListState> {
 
   StreamSubscription? _subscription;
   int _currentLimit = 50;
-  Timer? _confirmTimer; // 确认卡片 60s 过期倒计时
+  bool _otpSubmitting = false;
 
-  ChatViewModel(this.conversationId, this.ref) : super(ChatListState()) {
+  ChatViewModel(
+    this.conversationId,
+    this.ref, {
+    AiActionGateway? gateway,
+    bool autoInit = true,
+  }) : _gateway = gateway ?? const ApiAiActionGateway(),
+       super(ChatListState()) {
     _repo = ref.read(messageRepositoryProvider);
-    _init();
+    if (autoInit) _init();
   }
 
   void _init() async {
@@ -403,69 +427,295 @@ class ChatViewModel extends StateNotifier<ChatListState> {
   }
 
   void setConfirm(AiConfirmData data) {
+    // 卡片轮次没有流式正文：清掉「正在输入」气泡，避免卡片下方留一个闪烁光标。
     state = state.copyWith(
       confirmData: data,
       confirmCardStatus: ConfirmCardStatus.pending,
+      isAiStreaming: false,
+      currentAiToken: '',
+      aiStatusText: '',
+      confirmOtpExpiresAt: 0,
+      clearAiError: true,
     );
-    // 60 秒后自动过期，防"卡片挂一辈子"（后端 token 同样 60s TTL）
-    _confirmTimer?.cancel();
-    _confirmTimer = Timer(const Duration(seconds: 60), () {
-      if (!mounted) return;
-      state = state.copyWith(confirmCardStatus: ConfirmCardStatus.expired);
-    });
   }
 
+  /// 应用服务端拉取到的未完成动作（socket 事件丢失 / 重进会话后的补偿）。
+  ///
+  /// 去重规则：当前已有一张「活卡」（可点击、确认中、输码中）时一律保留，
+  /// 不覆盖——恢复是尽力而为，不能顶掉用户正在操作的卡片。只有卡片已过期/
+  /// 失败/取消，或当前根本没有卡片时才应用恢复结果。
+  void applyRecoveredPending(AiPendingConfirm pending) {
+    if (!mounted) return;
+    if (state.confirmData != null &&
+        _isConfirmActive(state.confirmCardStatus)) {
+      return;
+    }
+
+    // CONFIRMED：提现已确认、正在等短信验证码，直接进入输码态。
+    if (pending.awaitingOtp) {
+      state = state.copyWith(
+        confirmData: pending.card,
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmOtpExpiresAt: pending.otpExpiresAt,
+        isAiStreaming: false,
+        currentAiToken: '',
+        aiStatusText: '',
+        clearAiError: true,
+      );
+      return;
+    }
+
+    // CONFIRM_CREATED：服务端已重签令牌，按普通待确认卡展示。
+    state = state.copyWith(
+      confirmData: pending.card,
+      confirmCardStatus: ConfirmCardStatus.pending,
+      confirmOtpExpiresAt: 0,
+      isAiStreaming: false,
+      currentAiToken: '',
+      aiStatusText: '',
+      clearAiError: true,
+    );
+  }
+
+  /// 卡片是否仍在进行中（用户尚未得到终态）。
+  bool _isConfirmActive(ConfirmCardStatus status) =>
+      status == ConfirmCardStatus.pending ||
+      status == ConfirmCardStatus.loading ||
+      status == ConfirmCardStatus.awaitingOtp ||
+      status == ConfirmCardStatus.otpSubmitting;
+
+  /// 从服务端拉取本会话未完成的确认动作并应用。
+  ///
+  /// 恢复是尽力而为：网络或服务端失败只记日志，不能让聊天主流程受影响。
+  Future<void> recoverPendingCard() async {
+    if (!mounted) return;
+    try {
+      final pending = await _gateway.recoverPending(conversationId);
+      if (!mounted || pending == null) return;
+      applyRecoveredPending(pending);
+    } catch (e) {
+      debugPrint('[ChatViewModel] recover pending card failed: $e');
+    }
+  }
+
+  /// 通过一次性令牌确认动作。提现动作会返回 needOtp，进入验证码输入态。
   Future<void> confirmAction() async {
     final confirm = state.confirmData;
     if (confirm == null) return;
-    _confirmTimer?.cancel(); // 取消过期计时器
-    state = state.copyWith(confirmCardStatus: ConfirmCardStatus.loading);
+    if (confirm.confirmToken.isEmpty) return;
+    if (state.confirmCardStatus == ConfirmCardStatus.expired ||
+        state.confirmCardStatus == ConfirmCardStatus.loading) {
+      return;
+    }
+
+    state = state.copyWith(
+      confirmCardStatus: ConfirmCardStatus.loading,
+      clearAiError: true,
+    );
+
     try {
-      final res = await Api.confirmAction(confirm.confirmToken);
-      final needOtp = res['needOtp'] as bool? ?? false;
-      if (needOtp) {
-        // 提现：token 已消费，等用户输验证码——保留卡片，让它"变形"
-        state = state.copyWith(confirmCardStatus: ConfirmCardStatus.needOtp);
-      } else {
-        // 非提现：token 已消费，直接成功——卡片消失
-        state = state.copyWith(confirmCardStatus: ConfirmCardStatus.success);
+      final response = await _gateway.confirm(confirm.confirmToken);
+      if (!mounted) return;
+
+      if (response.needOtp) {
+        state = state.copyWith(
+          confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+          confirmOtpExpiresAt: response.otpExpiresAt,
+        );
+        return;
       }
-    } catch (e) {
+
+      if (!response.success) {
+        state = state.copyWith(
+          confirmCardStatus: _isConfirmTokenTerminal(response.message)
+              ? ConfirmCardStatus.expired
+              : ConfirmCardStatus.failed,
+          confirmErrorMessage: response.message ?? '操作失败',
+        );
+        return;
+      }
+
       state = state.copyWith(
-        confirmCardStatus: ConfirmCardStatus.failed,
-        confirmErrorMessage: e.toString(),
+        confirmCardStatus: ConfirmCardStatus.success,
+        clearConfirm: true,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final text = _errorText(e);
+      state = state.copyWith(
+        confirmCardStatus: _isConfirmTokenTerminal(text)
+            ? ConfirmCardStatus.expired
+            : ConfirmCardStatus.failed,
+        confirmErrorMessage: text,
       );
     }
   }
 
-  /// 提现 OTP 验码 → 验过则收起卡片
-  Future<void> confirmWithdrawOtp(String code) async {
-    state = state.copyWith(confirmCardStatus: ConfirmCardStatus.loading);
+  /// 提交短信验证码。验证失败时保留输入（状态维持 awaitingOtp）。
+  Future<void> submitConfirmOtp(String code) async {
+    final confirm = state.confirmData;
+    if (confirm == null) return;
+    if (state.confirmCardStatus != ConfirmCardStatus.awaitingOtp) return;
+    if (_otpSubmitting) return;
+
+    _otpSubmitting = true;
+    state = state.copyWith(
+      confirmCardStatus: ConfirmCardStatus.otpSubmitting,
+      clearAiError: true,
+    );
     try {
-      await Api.confirmWithdrawOtp(code);
+      final response = await _gateway.confirmWithOtp(code);
+      if (!mounted) return;
+
+      if (response.needOtp || !response.success) {
+        state = state.copyWith(
+          confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+          confirmErrorMessage: response.message ?? '验证码错误，请重试',
+        );
+        return;
+      }
+
       state = state.copyWith(
-        confirmData: null,
         confirmCardStatus: ConfirmCardStatus.success,
+        clearConfirm: true,
       );
     } catch (e) {
+      if (!mounted) return;
+      // 保留卡片与已输入内容，允许在有效期内重试。
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmErrorMessage: _errorText(e),
+      );
+    } finally {
+      _otpSubmitting = false;
+    }
+  }
+
+  /// 取消动作：本地立即关闭卡片，服务端取消为尽力而为（失败也关闭）。
+  ///
+  /// 恢复出的待输码卡没有令牌（`CONFIRM_CREATED` 的令牌已随首次确认消费），
+  /// 必须靠 `requestId` 绑定到对应的待执行任务，服务端才敢撤销。
+  Future<void> cancelConfirm() async {
+    final confirm = state.confirmData;
+    final token = confirm?.confirmToken ?? '';
+    final requestId = confirm?.requestId;
+    if (!mounted) return;
+    if (token.isEmpty && (requestId == null || requestId.isEmpty)) {
+      clearConfirm();
+      return;
+    }
+
+    state = state.copyWith(
+      confirmCardStatus: ConfirmCardStatus.cancelled,
+      clearConfirm: true,
+      clearAiError: true,
+    );
+
+    try {
+      await _gateway.cancel(token, requestId: requestId);
+    } catch (_) {
+      // 本地已经关闭，网络失败不影响用户。
+    }
+  }
+
+  /// 卡片到期：禁用确认/取消并展示已过期。
+  void markConfirmExpired() {
+    if (!mounted) return;
+    if (state.confirmData == null) return;
+    state = state.copyWith(confirmCardStatus: ConfirmCardStatus.expired);
+  }
+
+  /// 处理服务端 AI_ACTION_RESULT：成功关闭卡片，失败展示可读原因并允许重试。
+  void handleActionResult(AiActionResult result) {
+    if (!mounted) return;
+
+    final confirm = state.confirmData;
+    if (confirm != null &&
+        confirm.action.isNotEmpty &&
+        result.action.isNotEmpty &&
+        confirm.action != result.action) {
+      // 不是当前卡片对应的动作，忽略。
+      return;
+    }
+
+    if (result.success) {
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.success,
+        clearConfirm: true,
+      );
+    } else {
       state = state.copyWith(
         confirmCardStatus: ConfirmCardStatus.failed,
-        confirmErrorMessage: e.toString(),
+        confirmErrorMessage: result.message.isNotEmpty ? result.message : '操作失败',
       );
+    }
+  }
+
+  /// 重新发送提现验证码；失败保留卡片和错误提示。
+  Future<void> resendConfirmOtp() async {
+    if (state.confirmCardStatus != ConfirmCardStatus.awaitingOtp &&
+        state.confirmCardStatus != ConfirmCardStatus.otpSubmitting) {
+      return;
+    }
+    if (_otpSubmitting) return;
+    try {
+      final response = await _gateway.resendOtp();
+      if (!mounted) return;
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmOtpExpiresAt: response.otpExpiresAt,
+        clearAiError: true,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      state = state.copyWith(
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmErrorMessage: _errorText(e),
+      );
+    }
+  }
+
+  /// 用户开始修改输入时清掉旧错误，避免红色提示一直挂着。
+  void clearConfirmError() {
+    if (!mounted) return;
+    if (state.confirmErrorMessage == null) return;
+    state = state.copyWith(clearAiError: true);
+  }
+
+  /// 人工交接状态横幅（转人工/离线/回 AI）。
+  void setHandoffBanner(String? text) {
+    if (!mounted) return;
+    state = state.copyWith(handoffBanner: text ?? '');
+    if (text == null) {
+      state = state.copyWith(clearHandoffBanner: true);
     }
   }
 
   void clearConfirm() {
+    if (!mounted) return;
     state = state.copyWith(
-      confirmData: null,
       confirmCardStatus: ConfirmCardStatus.pending,
+      clearConfirm: true,
+      clearAiError: true,
     );
+  }
+
+  String _errorText(Object error) {
+    if (error is AiActionException) return error.message;
+    return error.toString();
+  }
+
+  /// 确认令牌失效/过期是终态错误：再点只会得到同一个 400，
+  /// 应把卡片置为 expired（按钮禁用），而不是可重试的 failed。
+  bool _isConfirmTokenTerminal(String? message) {
+    final text = (message ?? '').toLowerCase();
+    return text.contains('confirm token') &&
+        (text.contains('invalid') || text.contains('expired'));
   }
 
   @override
   void dispose() {
     _subscription?.cancel();
-    _confirmTimer?.cancel();
     super.dispose();
   }
 }
