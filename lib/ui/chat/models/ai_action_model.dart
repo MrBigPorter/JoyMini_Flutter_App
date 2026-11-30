@@ -198,6 +198,61 @@ class AiActionResult {
   }
 }
 
+/// 服务端可恢复的未完成动作（GET /ai/customer/confirm/pending）
+///
+/// socket 事件只发一次，丢失或用户重进会话时靠这个模型把卡片补回来。
+/// 两种状态：
+///   - `CONFIRM_CREATED`：带新的 `confirmToken`，客户端按普通确认卡展示；
+///   - `CONFIRMED`：提现已确认、正在等短信验证码，不带令牌，直接进输码态。
+class AiPendingConfirm {
+  /// 服务端动作状态：`CONFIRM_CREATED` 或 `CONFIRMED`。
+  final String status;
+
+  /// 卡片内容（title / fields / summary / needsOtp 等与服务端事件同形）。
+  final AiConfirmData card;
+
+  /// 验证码有效期（epoch ms）；仅 `CONFIRMED` 有值，0 表示未提供。
+  final int otpExpiresAt;
+
+  const AiPendingConfirm({
+    required this.status,
+    required this.card,
+    this.otpExpiresAt = 0,
+  });
+
+  factory AiPendingConfirm.fromJson(Map<String, dynamic> json) {
+    return AiPendingConfirm(
+      status: json['status']?.toString() ?? 'CONFIRM_CREATED',
+      card: AiConfirmData.fromJson(json),
+      otpExpiresAt: _toMillis(json['otpExpiresAt']),
+    );
+  }
+
+  /// 解析恢复端点的整个响应体 `{ pending: null | {...} }`。
+  ///
+  /// 无未完成动作时返回 null；响应形状异常同样按空处理，避免把坏数据
+  /// 渲染成一张不可点击的卡。
+  static AiPendingConfirm? fromResponse(dynamic raw) {
+    final map =
+        raw is Map ? Map<String, dynamic>.from(raw) : const <String, dynamic>{};
+    final pending = map['pending'];
+    if (pending is! Map) return null;
+    return AiPendingConfirm.fromJson(Map<String, dynamic>.from(pending));
+  }
+
+  /// 已确认、等待用户输入短信验证码。
+  bool get awaitingOtp => status == 'CONFIRMED';
+
+  /// 时间字段容错：服务端历史上可能返回 epoch ms 或 ISO 串。
+  static int _toMillis(dynamic raw) {
+    if (raw is num) return raw.toInt();
+    if (raw is String && raw.isNotEmpty) {
+      return DateTime.tryParse(raw)?.millisecondsSinceEpoch ?? 0;
+    }
+    return 0;
+  }
+}
+
 /// 卡片生命周期状态
 enum ConfirmCardStatus {
   pending, // 等待用户操作

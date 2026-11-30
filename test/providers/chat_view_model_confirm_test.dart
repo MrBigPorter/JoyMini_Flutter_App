@@ -11,10 +11,14 @@ class _FakeGateway implements AiActionGateway {
   Object? otpError;
   Object? cancelError;
   Object? resendError;
+  Object? recoverError;
+  AiPendingConfirm? recoverResult;
 
   final List<String> confirmTokens = [];
   final List<String> otpCodes = [];
   final List<String> cancelTokens = [];
+  final List<String?> cancelRequestIds = [];
+  final List<String> recoverConversations = [];
   int resendCount = 0;
 
   @override
@@ -32,8 +36,9 @@ class _FakeGateway implements AiActionGateway {
   }
 
   @override
-  Future<void> cancel(String token) async {
+  Future<void> cancel(String token, {String? requestId}) async {
     cancelTokens.add(token);
+    cancelRequestIds.add(requestId);
     if (cancelError != null) throw cancelError!;
   }
 
@@ -46,11 +51,19 @@ class _FakeGateway implements AiActionGateway {
       otpExpiresAt: DateTime.now().millisecondsSinceEpoch + 300000,
     );
   }
+
+  @override
+  Future<AiPendingConfirm?> recoverPending(String conversationId) async {
+    recoverConversations.add(conversationId);
+    if (recoverError != null) throw recoverError!;
+    return recoverResult;
+  }
 }
 
 AiConfirmData _confirmData({
   String action = 'withdraw',
   String token = 'tok-1',
+  String? requestId,
 }) {
   return AiConfirmData(
     action: action,
@@ -58,6 +71,7 @@ AiConfirmData _confirmData({
     fields: const [AiConfirmField(label: '金额', value: '₱500')],
     confirmToken: token,
     expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
+    requestId: requestId,
     needsOtp: true,
   );
 }
@@ -331,6 +345,124 @@ void main() {
 
       expect(vm.state.confirmData, isNotNull);
       expect(vm.state.confirmCardStatus, ConfirmCardStatus.pending);
+    });
+  });
+
+  group('ChatViewModel recovered pending', () {
+    AiPendingConfirm pendingCreated({
+      String requestId = 'req-1',
+      String token = 'tok-new',
+      String action = 'claim_coupon',
+    }) {
+      return AiPendingConfirm(
+        status: 'CONFIRM_CREATED',
+        card: AiConfirmData(
+          action: action,
+          title: '领券确认',
+          fields: const [AiConfirmField(label: '优惠券', value: 'Big Spender')],
+          confirmToken: token,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
+          requestId: requestId,
+        ),
+      );
+    }
+
+    AiPendingConfirm pendingOtp({String requestId = 'req-1'}) {
+      return AiPendingConfirm(
+        status: 'CONFIRMED',
+        card: AiConfirmData(
+          action: 'withdraw',
+          title: '提现确认',
+          fields: const [AiConfirmField(label: '金额', value: '₱500')],
+          confirmToken: '',
+          requestId: requestId,
+          needsOtp: true,
+        ),
+        otpExpiresAt: 1730000200000,
+      );
+    }
+
+    test('applies a CONFIRM_CREATED card when none is showing', () {
+      final vm = buildViewModel(_FakeGateway());
+
+      vm.applyRecoveredPending(pendingCreated());
+
+      expect(vm.state.confirmData, isNotNull);
+      expect(vm.state.confirmData!.confirmToken, 'tok-new');
+      expect(vm.state.confirmData!.requestId, 'req-1');
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.pending);
+    });
+
+    test('keeps a live card for the same requestId (no overwrite)', () {
+      final vm = buildViewModel(_FakeGateway());
+      final live = _confirmData(requestId: 'req-1');
+      vm.setConfirm(live);
+
+      vm.applyRecoveredPending(pendingCreated(requestId: 'req-1'));
+
+      expect(vm.state.confirmData, same(live));
+      expect(vm.state.confirmData!.confirmToken, 'tok-1');
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.pending);
+    });
+
+    test('replaces an expired card with the recovered one', () {
+      final vm = buildViewModel(_FakeGateway());
+      vm.setConfirm(_confirmData(requestId: 'req-1'));
+      vm.markConfirmExpired();
+
+      vm.applyRecoveredPending(pendingCreated(requestId: 'req-1'));
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.pending);
+      expect(vm.state.confirmData!.confirmToken, 'tok-new');
+    });
+
+    test('replaces a failed card with the recovered one', () {
+      final vm = buildViewModel(_FakeGateway());
+      vm.setConfirm(_confirmData(requestId: 'req-1'));
+      vm.handleActionResult(
+        AiActionResult(action: 'withdraw', success: false, message: '服务繁忙'),
+      );
+
+      vm.applyRecoveredPending(pendingCreated(requestId: 'req-1'));
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.pending);
+      expect(vm.state.confirmData!.confirmToken, 'tok-new');
+      expect(vm.state.confirmErrorMessage, isNull);
+    });
+
+    test('CONFIRMED recovery goes straight into awaitingOtp with expiry', () {
+      final vm = buildViewModel(_FakeGateway());
+
+      vm.applyRecoveredPending(pendingOtp());
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+      expect(vm.state.confirmData!.confirmToken, '');
+      expect(vm.state.confirmData!.requestId, 'req-1');
+      expect(vm.state.confirmOtpExpiresAt, 1730000200000);
+    });
+
+    test('a pending OTP flow is not displaced by a different clickable card',
+        () {
+      final vm = buildViewModel(_FakeGateway());
+      vm.applyRecoveredPending(pendingOtp(requestId: 'req-otp'));
+
+      vm.applyRecoveredPending(pendingCreated(requestId: 'req-new'));
+
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.awaitingOtp);
+      expect(vm.state.confirmData!.requestId, 'req-otp');
+    });
+
+    test('cancelling a recovered OTP card submits its requestId', () async {
+      final gateway = _FakeGateway();
+      final vm = buildViewModel(gateway);
+      vm.applyRecoveredPending(pendingOtp(requestId: 'req-otp'));
+
+      await vm.cancelConfirm();
+
+      // 恢复出的待输码卡没有令牌，只能靠 requestId 绑定待执行任务。
+      expect(gateway.cancelTokens, ['']);
+      expect(gateway.cancelRequestIds, ['req-otp']);
+      expect(vm.state.confirmCardStatus, ConfirmCardStatus.cancelled);
     });
   });
 }

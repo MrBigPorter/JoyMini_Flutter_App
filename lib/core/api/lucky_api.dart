@@ -957,11 +957,31 @@ class Api {
     return AiConfirmResponse.fromJson(_asMap(res));
   }
 
+  /// 拉取本会话未完成的确认动作（事件丢失 / 重进会话时补偿）。
+  ///
+  /// 返回 null 表示没有可恢复的卡片；`CONFIRM_CREATED` 会带新令牌，
+  /// `CONFIRMED` 只有验证码截止时间、没有令牌。
+  static Future<AiPendingConfirm?> recoverPendingAiAction(
+    String conversationId,
+  ) async {
+    final res = await Http.get<dynamic>(
+      '/api/v1/ai/customer/confirm/pending',
+      queryParameters: {'conversationId': conversationId},
+    );
+    return AiPendingConfirm.fromResponse(res);
+  }
+
   /// 取消待执行的卡片动作（服务端消费令牌并置为 CANCELLED）。
-  static Future<void> cancelAiAction(String token) async {
+  ///
+  /// [requestId] 用于绑定恢复出来的待输码卡（此时令牌已被消费），
+  /// 服务端据此校验只能取消自己的待执行任务。
+  static Future<void> cancelAiAction(String token, {String? requestId}) async {
     await Http.post<dynamic>(
       '/api/v1/ai/customer/confirm/cancel',
-      data: {'token': token},
+      data: {
+        'token': token,
+        if (requestId != null && requestId.isNotEmpty) 'requestId': requestId,
+      },
     );
   }
 

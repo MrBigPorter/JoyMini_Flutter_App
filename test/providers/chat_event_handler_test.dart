@@ -1,5 +1,7 @@
+import 'package:flutter_app/core/constants/socket_events.dart';
 import 'package:flutter_app/core/services/socket/socket_service.dart';
 import 'package:flutter_app/ui/chat/handlers/chat_event_handler.dart';
+import 'package:flutter_app/ui/chat/models/ai_action_model.dart';
 import 'package:flutter_app/ui/chat/providers/chat_view_model.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,7 +11,9 @@ class _RecordingChatViewModel extends ChatViewModel {
     : super(conversationId, ref, autoInit: false);
 
   int syncCount = 0;
+  int recoverCount = 0;
   final List<String> tokens = [];
+  final List<AiConfirmData> confirms = [];
 
   @override
   Future<void> performIncrementalSync() async {
@@ -19,6 +23,17 @@ class _RecordingChatViewModel extends ChatViewModel {
   @override
   void updateAiToken(String token) {
     if (token.isNotEmpty) tokens.add(token);
+  }
+
+  @override
+  Future<void> recoverPendingCard() async {
+    recoverCount += 1;
+  }
+
+  @override
+  void setConfirm(AiConfirmData data) {
+    confirms.add(data);
+    super.setConfirm(data);
   }
 }
 
@@ -90,6 +105,109 @@ void main() {
 
       expect(viewModels['conv-a']?.syncCount ?? 0, 0);
       expect(viewModels['conv-b']?.syncCount, 1);
+    });
+  });
+
+  group('ChatEventHandler confirm recovery', () {
+    test('init pulls the pending card once', () async {
+      final handler = ChatEventHandler(
+        'conv-a',
+        container.read(_refProvider),
+        socket,
+        'me',
+      )..initForTest();
+      addTearDown(handler.dispose);
+
+      await pumpEventQueue();
+
+      expect(viewModels['conv-a']?.recoverCount, 1);
+    });
+
+    test('each reconnect pulls the pending card once', () async {
+      final handler = ChatEventHandler(
+        'conv-a',
+        container.read(_refProvider),
+        socket,
+        'me',
+      )..initForTest();
+      addTearDown(handler.dispose);
+
+      await pumpEventQueue(); // init pull
+      socket.triggerConnectedForTest();
+      await pumpEventQueue();
+      socket.triggerConnectedForTest();
+      await pumpEventQueue();
+
+      expect(viewModels['conv-a']?.recoverCount, 3);
+    });
+  });
+
+  group('ChatEventHandler AI event conversation filter', () {
+    test('drops ai_confirm addressed to another conversation', () async {
+      final handler = ChatEventHandler(
+        'conv-a',
+        container.read(_refProvider),
+        socket,
+        'me',
+      )..initForTest();
+      addTearDown(handler.dispose);
+      await pumpEventQueue();
+
+      socket.handleDispatchForTest({
+        'type': SocketEvents.aiConfirm,
+        'data': {
+          'conversationId': 'conv-b',
+          'action': 'withdraw',
+          'confirmToken': 'tok-b',
+        },
+      });
+      await pumpEventQueue();
+
+      expect(viewModels['conv-a']?.confirms, isEmpty);
+      // conv-b 的 handler 不存在；确认事件也没有被串到它的 view model。
+      expect(viewModels['conv-b']?.confirms, isEmpty);
+    });
+
+    test('routes ai_confirm for this conversation', () async {
+      final handler = ChatEventHandler(
+        'conv-a',
+        container.read(_refProvider),
+        socket,
+        'me',
+      )..initForTest();
+      addTearDown(handler.dispose);
+      await pumpEventQueue();
+
+      socket.handleDispatchForTest({
+        'type': SocketEvents.aiConfirm,
+        'data': {
+          'conversationId': 'conv-a',
+          'action': 'withdraw',
+          'confirmToken': 'tok-a',
+        },
+      });
+      await pumpEventQueue();
+
+      expect(viewModels['conv-a']?.confirms.single.confirmToken, 'tok-a');
+    });
+
+    test('events without conversationId still route (legacy payload)', () async {
+      final handler = ChatEventHandler(
+        'conv-a',
+        container.read(_refProvider),
+        socket,
+        'me',
+      )..initForTest();
+      addTearDown(handler.dispose);
+      await pumpEventQueue();
+
+      socket.handleDispatchForTest({
+        'type': SocketEvents.aiConfirm,
+        'data': {'action': 'withdraw', 'confirmToken': 'tok-legacy'},
+      });
+      await pumpEventQueue();
+
+      expect(viewModels['conv-a']?.confirms.single.confirmToken, 'tok-legacy');
     });
   });
 }

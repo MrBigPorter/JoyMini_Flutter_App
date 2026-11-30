@@ -19,9 +19,13 @@ abstract class AiActionGateway {
 
   Future<AiConfirmResponse> confirmWithOtp(String code);
 
-  Future<void> cancel(String token);
+  /// [requestId] 仅在取消恢复出的待输码卡（令牌已被消费）时需要。
+  Future<void> cancel(String token, {String? requestId});
 
   Future<AiConfirmResponse> resendOtp();
+
+  /// 拉取本会话未完成的动作；返回 null 表示没有可恢复的卡片。
+  Future<AiPendingConfirm?> recoverPending(String conversationId);
 }
 
 class ApiAiActionGateway implements AiActionGateway {
@@ -46,9 +50,9 @@ class ApiAiActionGateway implements AiActionGateway {
   }
 
   @override
-  Future<void> cancel(String token) async {
+  Future<void> cancel(String token, {String? requestId}) async {
     try {
-      await Api.cancelAiAction(token);
+      await Api.cancelAiAction(token, requestId: requestId);
     } catch (e) {
       throw AiActionException(_messageOf(e));
     }
@@ -58,6 +62,15 @@ class ApiAiActionGateway implements AiActionGateway {
   Future<AiConfirmResponse> resendOtp() async {
     try {
       return await Api.resendAiActionOtp();
+    } catch (e) {
+      throw AiActionException(_messageOf(e));
+    }
+  }
+
+  @override
+  Future<AiPendingConfirm?> recoverPending(String conversationId) async {
+    try {
+      return await Api.recoverPendingAiAction(conversationId);
     } catch (e) {
       throw AiActionException(_messageOf(e));
     }

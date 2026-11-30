@@ -439,6 +439,65 @@ class ChatViewModel extends StateNotifier<ChatListState> {
     );
   }
 
+  /// 应用服务端拉取到的未完成动作（socket 事件丢失 / 重进会话后的补偿）。
+  ///
+  /// 去重规则：当前已有一张「活卡」（可点击、确认中、输码中）时一律保留，
+  /// 不覆盖——恢复是尽力而为，不能顶掉用户正在操作的卡片。只有卡片已过期/
+  /// 失败/取消，或当前根本没有卡片时才应用恢复结果。
+  void applyRecoveredPending(AiPendingConfirm pending) {
+    if (!mounted) return;
+    if (state.confirmData != null &&
+        _isConfirmActive(state.confirmCardStatus)) {
+      return;
+    }
+
+    // CONFIRMED：提现已确认、正在等短信验证码，直接进入输码态。
+    if (pending.awaitingOtp) {
+      state = state.copyWith(
+        confirmData: pending.card,
+        confirmCardStatus: ConfirmCardStatus.awaitingOtp,
+        confirmOtpExpiresAt: pending.otpExpiresAt,
+        isAiStreaming: false,
+        currentAiToken: '',
+        aiStatusText: '',
+        clearAiError: true,
+      );
+      return;
+    }
+
+    // CONFIRM_CREATED：服务端已重签令牌，按普通待确认卡展示。
+    state = state.copyWith(
+      confirmData: pending.card,
+      confirmCardStatus: ConfirmCardStatus.pending,
+      confirmOtpExpiresAt: 0,
+      isAiStreaming: false,
+      currentAiToken: '',
+      aiStatusText: '',
+      clearAiError: true,
+    );
+  }
+
+  /// 卡片是否仍在进行中（用户尚未得到终态）。
+  bool _isConfirmActive(ConfirmCardStatus status) =>
+      status == ConfirmCardStatus.pending ||
+      status == ConfirmCardStatus.loading ||
+      status == ConfirmCardStatus.awaitingOtp ||
+      status == ConfirmCardStatus.otpSubmitting;
+
+  /// 从服务端拉取本会话未完成的确认动作并应用。
+  ///
+  /// 恢复是尽力而为：网络或服务端失败只记日志，不能让聊天主流程受影响。
+  Future<void> recoverPendingCard() async {
+    if (!mounted) return;
+    try {
+      final pending = await _gateway.recoverPending(conversationId);
+      if (!mounted || pending == null) return;
+      applyRecoveredPending(pending);
+    } catch (e) {
+      debugPrint('[ChatViewModel] recover pending card failed: $e');
+    }
+  }
+
   /// 通过一次性令牌确认动作。提现动作会返回 needOtp，进入验证码输入态。
   Future<void> confirmAction() async {
     final confirm = state.confirmData;
@@ -533,10 +592,15 @@ class ChatViewModel extends StateNotifier<ChatListState> {
   }
 
   /// 取消动作：本地立即关闭卡片，服务端取消为尽力而为（失败也关闭）。
+  ///
+  /// 恢复出的待输码卡没有令牌（`CONFIRM_CREATED` 的令牌已随首次确认消费），
+  /// 必须靠 `requestId` 绑定到对应的待执行任务，服务端才敢撤销。
   Future<void> cancelConfirm() async {
-    final token = state.confirmData?.confirmToken;
+    final confirm = state.confirmData;
+    final token = confirm?.confirmToken ?? '';
+    final requestId = confirm?.requestId;
     if (!mounted) return;
-    if (token == null || token.isEmpty) {
+    if (token.isEmpty && (requestId == null || requestId.isEmpty)) {
       clearConfirm();
       return;
     }
@@ -548,7 +612,7 @@ class ChatViewModel extends StateNotifier<ChatListState> {
     );
 
     try {
-      await _gateway.cancel(token);
+      await _gateway.cancel(token, requestId: requestId);
     } catch (_) {
       // 本地已经关闭，网络失败不影响用户。
     }

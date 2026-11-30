@@ -55,6 +55,10 @@ class ChatEventHandler {
     _setupReadReceiptDebounce();
     _setupJoinRoomLogic();
 
+    // 进入会话时补拉一次未完成的确认卡片：ai_confirm 只发一次，
+    // 用户不在页面或事件在途丢失时没有别的补偿路径。
+    Future.microtask(_recoverPendingCard);
+
     Future.microtask(() => markAsRead());
     debugPrint("💬 [ChatEventHandler] Initialization completed");
   }
@@ -64,6 +68,7 @@ class ChatEventHandler {
   void initForTest() {
     _setupSubscriptions();
     _setupJoinRoomLogic();
+    Future.microtask(_recoverPendingCard);
   }
 
   void dispose() {
@@ -99,6 +104,8 @@ class ChatEventHandler {
       if (_isDisposed) return;
       debugPrint(" [WS] Socket reconnected, re-joining room: $conversationId");
       _joinRoom(triggerSync: true);
+      // 重连时同样补拉：断线期间到达的 ai_confirm 已经丢了。
+      Future.microtask(_recoverPendingCard);
     });
 
     if (_socketService.socket?.connected == true) {
@@ -138,6 +145,23 @@ class ChatEventHandler {
     );
     _recallSub = _socketService.recallEventStream.listen(_onMessageRecalled);
     _aiSub = _socketService.aiEventStream.listen(_onAiEvent);
+  }
+
+  /// 请求 view model 从服务端补拉未完成动作。仅尽力而为：失败只记日志。
+  ///
+  /// 卡片状态机与网关都在 view model 里，这里只负责在正确的时机触发。
+  void _recoverPendingCard() {
+    if (_isDisposed) return;
+    try {
+      final notifier = _ref.read(
+        chatViewModelProvider(conversationId).notifier,
+      );
+      notifier.recoverPendingCard().catchError((Object e) {
+        debugPrint('[ChatEventHandler] Recover pending card failed: $e');
+      });
+    } catch (e) {
+      debugPrint('[ChatEventHandler] Recover pending card unavailable: $e');
+    }
   }
 
   // ===========================================================================
@@ -211,6 +235,15 @@ class ChatEventHandler {
     final type = payload['type'] as String?;
     final data = payload['data'] as Map<String, dynamic>?;
     if (type == null || data == null) return;
+
+    // AI 事件走用户私有房间：同一账号双开两个聊天页时，事件会同时到达
+    // 两个 handler。带 conversationId 的事件必须按会话过滤，避免串卡。
+    final eventConversationId = data['conversationId']?.toString();
+    if (eventConversationId != null &&
+        eventConversationId.isNotEmpty &&
+        eventConversationId != conversationId) {
+      return;
+    }
 
     try {
       final vmNotifier = _ref.read(
